@@ -143,4 +143,9 @@ test('client source keeps the theme-token and safety conventions', () => {
   assert.ok(CLIENT.includes('readOnlyReason'), 'home/overridden rows are distinguished')
   assert.ok(CLIENT.includes('.mcpm-skill-name{font-weight:400}'), 'skill names use the command-row weight')
   assert.ok(CLIENT.includes("'mcpm-name mcpm-skill-name'"), 'the Skills page applies the command-row weight')
+  // #10: DSH only defines --dsw-alias-label-primary-inverted for text on a
+  // filled brand surface; the old --dsw-alias-label-on-brand is absent, so the
+  // #fff fallback won and dark-mode buttons rendered white on near-white.
+  assert.ok(CLIENT.includes('var(--dsw-alias-label-primary-inverted,#fff)'), 'primary button text uses the host inverted-label token')
+  assert.ok(!CLIENT.includes('--dsw-alias-label-on-brand'), 'no reference to the undefined on-brand token')
 })
