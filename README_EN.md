@@ -29,7 +29,7 @@
 ## ✨ Features
 
 - **📋 Server list**: every configured MCP server (`@deepseek-ai/dsh-mcp-client`) with `serverName`, transport (`stdio` / `streamable-http`), URL or command, enablement, live Loader phase, and registered tool count.
-- **➕ Add / remove**: a form with env / headers / args / cwd / timeout / reconnection, format and duplicate validation, and one-click removal.
+- **➕ Add / edit / remove**: a form with env / headers / args / cwd / timeout / reconnection, format and duplicate validation, and one-click removal.
 - **🔌 Enable / disable**: manages current-profile rows, preferring the official `pluginManager.setPluginEnabled()`; falls back to the current profile patch when the row is unaddressable.
 - **🔄 Restart**: disable and re-enable, reconnect, and re-sync tools while watching the Loader phase.
 - **💾 Persistence**: writes to the **current profile** (`profiles/<profile>/cordis.patch.yml`) and survives restart. Rows from `~/.dsh/cordis.patch.yml` (global home) are listed read-only: visible, but not edited, toggled, or exported. The path area shows only the current profile unless the home layer actually has MCP rows (or overrides a profile row).
@@ -37,7 +37,7 @@
 - **⚙️ 0.2.x fields**: `cwd`, `toolCallTimeoutMs`, `failOnStartupError`, `maxInstructionBytes`, `reconnect.{enabled,initialDelayMs,maxDelayMs,maxAttempts}`.
 - **📦 Backup / restore**: JSON export and import; imports add missing rows and skip existing ones.
 - **🤖 Model tools**: four `mcp_manager_*` tools registered on the Host.
-- **🧠 Skills**: **Settings → Skills** aggregates the global registry and every live session scope, grouped by source (project root, runtime, custom root, user root, bundled root, plugin-provided). Project-root, user-root, and plugin skills can genuinely be disabled through rank-0 override providers in the global layer and each agent scope. State lives in `dsh-skill-manager.json` and applies immediately.
+- **🧠 Skills**: **Settings → Skills** aggregates the global registry and every live session scope, grouped by source (project root, runtime, custom root, user root, bundled root, plugin-provided). Project-root, user-root, and plugin skills can genuinely be disabled through rank-0 override providers in the global layer and each agent scope. State lives in `dsh-skill-manager.json` and applies immediately. **Browse and toggle only**: there is no create / edit / delete for skills — edit the `SKILL.md` file directly for that.
 - **🌐 HTTP API**: `POST /dsh-mcp-manager/api` with `{op, args}` → `{ok, ...}`. POST-only, requires `x-dsh-plugin: dsh-mcp-manager`, and validates the same-origin `Origin` (local scripts without an Origin still work).
 - **🎨 Host-consistent UI**: page width, type sizes, cards, status chips, switches, search fields, and dialogs use `--dsw-alias-*` theme tokens; Chinese and English go through the Client locale service; dialogs support Escape, backdrop close, and focus restore.
 - **📦 One-command install**: `dsh plugin --profile <profile> add` installs and mounts the bundle.
@@ -73,7 +73,7 @@ dsh plugin --profile desktop add @xxxyz/dsh-mcp-manager@latest
 
 You can also raise the version in `~/.dsh/profiles/<profile>/package.json` and run `pnpm install`, then hard-refresh.
 
-> **Version requirement**: this package declares `engines.dsh = ">=0.2.1-rc.2 <0.3.0"`. Older DSH releases (0.1.x) refuse to mount it; 0.3+ needs an upgrade against the new contract. Re-tested on **DSH 0.2.1-rc.5**; the range is unchanged.
+> **Version requirement**: this package declares `engines.dsh = ">=0.2.1-rc.2 <0.3.0"`. Older DSH releases (0.1.x) refuse to mount it; 0.3+ needs an upgrade against the new contract. Verified on **DSH 0.2.1-rc.2 – 0.2.2-rc.5**; the range is unchanged.
 
 <details>
 <summary><b>FAQ</b></summary>
@@ -115,6 +115,7 @@ Then restart DSH.
 
 - **Browse/search**: aggregates global skills and every live session's preset-scope skills, grouped by source (project root, runtime, custom root, user root, bundled root, plugin-provided), then by provider. Search filters live.
 - **Enable/disable**: every skill can be toggled. Project-root, user-root, and plugin skills are genuinely shadowed by rank-0 providers registered in the global layer and in each agent scope.
+- **No create / edit / delete**: skills are owned by DSH's filesystem provider, so this page browses and toggles only. To add or change one, edit `<root>/<name>/SKILL.md` directly (frontmatter needs at least `name` and `description`); the watcher picks it up.
 - **Persistence**: state is written to `<profileDir>/dsh-skill-manager.json` and survives restart; changes apply through HMR.
 
 ## ⚙️ Configuration
@@ -144,7 +145,7 @@ The bundle patch from `dsh plugin add` writes this row automatically.
 ## 🏗️ Architecture
 
 - **Host** (`src/index.ts` → `lib/index.js`, 0.2.x named exports `name` / `inject` / `Config` / `apply`):
-  - Hard dependencies: `timer`, `fs`, `tools`. `skills`, `agents`, `pluginManager`, `configEditor`, and `webServer` are optional through `ctx.inject([...])`, so their registrations follow the service lifetime.
+  - Hard dependencies: `timer`, `fs`, `tools`. `skills` / `agents` / `webServer` mount optionally through `ctx.inject([...])` (registrations follow the service lifetime); `pluginManager` / `configEditor` / `settings` / `sandboxPolicy` are probed with `ctx.get` and used when present, falling back to document-level YAML editing.
   - MCP: writes only the current profile; profile rows prefer `configEditor` for writes and `pluginManager` for toggles; rows from `~/.dsh/cordis.patch.yml` are shown read-only because the home layer outranks profile and is not a supported write target.
   - Skills: one global provider plus one rank-0 provider per agent scope; `skill-list` aggregates the global layer, agent scopes, and user skill roots.
   - Registers four model tools (`ctx.tools.register(defineTool(...))`) and the exact `POST /dsh-mcp-manager/api` route, both scoped through `ctx.effect`.
@@ -166,7 +167,7 @@ npm run lint         # node --check lib/client.js && node --check lib/index.js
 - Host source: `src/index.ts`; browser bundle: `lib/client.js` (hand-written, no build step).
 - Runtime dependencies: `yaml` (document-level editing) and `@deepseek-ai/schemastery` (Config); `@deepseek-ai/dsh-tools` is provided by the DSH runtime.
 - Test fixtures: `tests/helpers.mjs` (fake Cordis ctx); `tests/client.test.mjs` renders both pages with ReactDOMServer as a smoke test.
-- Release: `npm version patch && npm publish` (`prepublishOnly` builds; the scoped package sets `publishConfig.access: public`).
+- Release: `npm version patch && npm publish` (`prepublishOnly` builds and runs the full test suite; the scoped package sets `publishConfig.access: public`).
 
 ## License
 
