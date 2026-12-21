@@ -379,3 +379,180 @@ test('mcpm-tools returns ok:false when schemas() throws', async () => {
   assert.equal(result.json.ok, false)
   assert.match(result.json.error, /registry exploded/)
 })
+
+test('0.3.x fields: startupTimeoutMs, closeTimeoutMs, toolLoading round-trip and validation', async () => {
+  const home = freshHome('dsh-mcp-')
+  const ctx = apply(home)
+  let result = await call(ctx._route(), {
+    op: 'mcpm-add',
+    args: { serverName: 'slow', transport: 'stdio', command: 'echo hi', startupTimeoutMs: 30000, closeTimeoutMs: 8000, toolLoading: 'on-demand' },
+  })
+  assert.equal(result.json.ok, true)
+  let patch = ctx._files.get(PROFILE_PATCH(home))
+  assert.match(patch, /startupTimeoutMs: 30000/)
+  assert.match(patch, /closeTimeoutMs: 8000/)
+  assert.match(patch, /toolLoading: on-demand/)
+
+  result = await call(ctx._route(), { op: 'mcpm-list', args: {} })
+  let row = result.json.rows.find((entry) => entry.id === 'mcp-slow')
+  assert.equal(row.startupTimeoutMs, 30000)
+  assert.equal(row.closeTimeoutMs, 8000)
+  assert.equal(row.toolLoading, 'on-demand')
+
+  // editing back to defaults clears the overrides instead of keeping stale values
+  result = await call(ctx._route(), { op: 'mcpm-edit', args: { id: 'mcp-slow', serverName: 'slow', transport: 'stdio', command: 'echo hi', startupTimeoutMs: 60000, closeTimeoutMs: 5000, toolLoading: 'eager' } })
+  assert.equal(result.json.ok, true)
+  patch = ctx._files.get(PROFILE_PATCH(home))
+  assert.match(patch, /startupTimeoutMs: 60000/)
+  assert.doesNotMatch(patch, /closeTimeoutMs/, '5000 is the mcp-client default and is omitted')
+  assert.doesNotMatch(patch, /toolLoading/, 'eager is the mcp-client default and is omitted')
+  result = await call(ctx._route(), { op: 'mcpm-list', args: {} })
+  row = result.json.rows.find((entry) => entry.id === 'mcp-slow')
+  assert.equal(row.startupTimeoutMs, 60000)
+  assert.equal(row.closeTimeoutMs, null)
+  assert.equal(row.toolLoading, 'eager')
+
+  const bad = await call(ctx._route(), { op: 'mcpm-add', args: { serverName: 'bad', transport: 'stdio', command: 'echo', toolLoading: 'lazy' } })
+  assert.equal(bad.json.ok, false)
+  assert.match(bad.json.error, /toolLoading/)
+})
+
+test('0.3.x opaque fields (expandTemplates, oauth, credential templates) survive edits', async () => {
+  const home = freshHome('dsh-mcp-')
+  const files = new Map()
+  plugin.apply(makeCtx(home, files))
+  const patch = [
+    '- insert:',
+    '    - id: mcp-auth',
+    '      name: "@deepseek-ai/dsh-mcp-client"',
+    '      config:',
+    '        serverName: auth',
+    '        transport: streamable-http',
+    '        url: https://mcp.example.com/mcp',
+    '        headers:',
+    '          Authorization: "Bearer ${credential:MCP_TOKEN}"',
+    '        expandTemplates: true',
+    '        oauth:',
+    '          clientId: my-client',
+    '',
+  ].join('\n')
+  files.set(PROFILE_PATCH(home), patch)
+  const ctx = makeCtx(home, files)
+  plugin.apply(ctx)
+  const result = await call(ctx._route(), { op: 'mcpm-edit', args: { id: 'mcp-auth', serverName: 'auth', transport: 'streamable-http', url: 'https://mcp.example.com/mcp2', headers: 'Authorization=Bearer ${credential:MCP_TOKEN}' } })
+  assert.equal(result.json.ok, true)
+  const updated = ctx._files.get(PROFILE_PATCH(home))
+  assert.match(updated, /expandTemplates: true/)
+  assert.match(updated, /clientId: my-client/)
+  assert.match(updated, /\$\{credential:MCP_TOKEN\}/)
+  assert.match(updated, /mcp2/)
+})
+
+// --- DSH 0.3.0 compatibility ---
+
+test('api route registers anonymous auth so 0.3.x admission does not 401', async () => {
+  const home = freshHome('dsh-mcp-')
+  const ctx = apply(home)
+  const route = ctx._route()
+  assert.ok(route, 'route registered')
+  assert.equal(route.kind, 'exact')
+  assert.equal(route.path, '/dsh-mcp-manager/api')
+  assert.equal(route.auth, 'anonymous', 'explicit anonymous admission keeps the plugin alive on 0.3.x')
+  const result = await call(route, { op: 'plugin-version', args: {} })
+  assert.equal(result.status, 200)
+  assert.equal(result.json.ok, true)
+})
+
+test('0.3.x tool listing: mcpm-list counts tools via tools.getAll()', async () => {
+  const home = freshHome('dsh-mcp-')
+  const list = [
+    { name: 'mcp__tavily__search', description: 'web search', parameters: {} },
+    { name: 'mcp__tavily__extract', description: 'extract', parameters: {} },
+    { name: 'mcp__other__x', description: 'x', parameters: {} },
+  ]
+  const ctx = makeCtx(home, null, { tools: { register() {}, getAll: () => list } })
+  plugin.apply(ctx)
+  await call(ctx._route(), { op: 'mcpm-add', args: { serverName: 'tavily', transport: 'stdio', command: 'echo' } })
+  const result = await call(ctx._route(), { op: 'mcpm-list', args: {} })
+  assert.equal(result.json.ok, true)
+  const row = result.json.rows.find((entry) => entry.id === 'mcp-tavily')
+  assert.equal(row.toolCount, 2)
+})
+
+test('0.3.x tool preview: mcpm-tools reads tools.getAll() and reports its errors', async () => {
+  const home = freshHome('dsh-mcp-')
+  const ctx = makeCtx(home, null, {
+    tools: { register() {}, getAll: () => [{ name: 'mcp__github__get_repo', description: 'Fetch a repository.', parameters: { type: 'object', properties: { repo: { type: 'string' } }, required: ['repo'] } }] },
+  })
+  plugin.apply(ctx)
+  const result = await call(ctx._route(), { op: 'mcpm-tools', args: { serverName: 'github' } })
+  assert.equal(result.json.ok, true)
+  assert.equal(result.json.tools.length, 1)
+  assert.equal(result.json.tools[0].name, 'get_repo')
+  assert.equal(result.json.tools[0].parameters[0].key, 'repo')
+
+  const broken = freshHome('dsh-mcp-')
+  const ctx2 = makeCtx(broken, null, { tools: { register() {}, getAll: () => { throw new Error('getAll failed') } } })
+  plugin.apply(ctx2)
+  const error = await call(ctx2._route(), { op: 'mcpm-tools', args: { serverName: 'github' } })
+  assert.equal(error.json.ok, false)
+  assert.match(error.json.error, /getAll failed/)
+})
+
+test('mcpm-set-enabled treats pluginManager cancelled as an error', async () => {
+  const home = freshHome('dsh-mcp-')
+  const pluginManager = {
+    async listPlugins() { return [{ entryId: 'include:mcp-svc9', patchId: 'mcp-svc9', moduleName: MCP, enabled: true, fiberPhase: 'active' }] },
+    async setPluginEnabled() { return { changed: false, application: 'cancelled', error: { diagnostic: 'approval denied' } } },
+  }
+  const ctx = apply(home, { services: { pluginManager } })
+  await call(ctx._route(), { op: 'mcpm-add', args: { serverName: 'svc9', transport: 'stdio', command: 'echo' } })
+  const result = await call(ctx._route(), { op: 'mcpm-set-enabled', args: { id: 'mcp-svc9', enabled: false } })
+  assert.equal(result.json.ok, false)
+  assert.match(result.json.error, /approval denied/)
+})
+
+test('mcpm-set-enabled passes through restart-required as a warning', async () => {
+  const home = freshHome('dsh-mcp-')
+  const pluginManager = {
+    async listPlugins() { return [{ entryId: 'include:mcp-svc10', patchId: 'mcp-svc10', moduleName: MCP, enabled: true, fiberPhase: 'active' }] },
+    async setPluginEnabled() { return { changed: true, application: 'restart-required' } },
+  }
+  const ctx = apply(home, { services: { pluginManager } })
+  await call(ctx._route(), { op: 'mcpm-add', args: { serverName: 'svc10', transport: 'stdio', command: 'echo' } })
+  const result = await call(ctx._route(), { op: 'mcpm-set-enabled', args: { id: 'mcp-svc10', enabled: false } })
+  assert.equal(result.json.ok, true)
+  assert.match(result.json.warning, /restart/)
+})
+
+test('mcpm-edit prefers configEditor.editRow() on 0.3.x for disabled/failed rows', async () => {
+  const home = freshHome('dsh-mcp-')
+  const calls = []
+  const entry = { options: { id: 'mcp-cfg2', name: MCP, config: { serverName: 'cfg2', transport: 'stdio', command: 'old', disabled: true } }, fiber: { state: 2 } }
+  const configEditor = {
+    entries() { return [entry] },
+    async edit() { calls.push('edit'); throw new Error('row is disabled') },
+    async editRow(target, change) { calls.push('editRow'); calls.push(change(target.options.config, {})) },
+  }
+  const ctx = apply(home, { services: { configEditor } })
+  await call(ctx._route(), { op: 'mcpm-add', args: { serverName: 'cfg2', transport: 'stdio', command: 'old' } })
+  const result = await call(ctx._route(), { op: 'mcpm-edit', args: { id: 'mcp-cfg2', serverName: 'cfg2', transport: 'stdio', command: 'new' } })
+  assert.equal(result.json.ok, true)
+  assert.deepEqual(calls.map((c) => typeof c === 'string' ? c : c.command), ['editRow', 'new'])
+})
+
+test('mcpm-edit falls back to edit() when editRow() is absent (0.2.x)', async () => {
+  const home = freshHome('dsh-mcp-')
+  const calls = []
+  const entry = { options: { id: 'mcp-cfg3', name: MCP, config: { serverName: 'cfg3', transport: 'stdio', command: 'old' } }, fiber: { state: 2 } }
+  const configEditor = {
+    entries() { return [entry] },
+    async edit(target, change) { calls.push(change(target.options.config, {})) },
+  }
+  const ctx = apply(home, { services: { configEditor } })
+  await call(ctx._route(), { op: 'mcpm-add', args: { serverName: 'cfg3', transport: 'stdio', command: 'old' } })
+  const result = await call(ctx._route(), { op: 'mcpm-edit', args: { id: 'mcp-cfg3', serverName: 'cfg3', transport: 'stdio', command: 'new' } })
+  assert.equal(result.json.ok, true)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].command, 'new')
+})

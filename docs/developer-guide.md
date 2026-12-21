@@ -1,6 +1,6 @@
 # dsh-mcp-manager 开发文档
 
-本仓库的开发 / 调试 / 发布指南，面向 DSH **0.2.1-rc.2 ~ 0.2.1-rc.5** 的插件契约。需要改动源码或排查挂载问题的人从这里开始。
+本仓库的开发 / 调试 / 发布指南，面向 DSH **0.2.1-rc.2 ~ 0.3.0-rc.4** 的插件契约。需要改动源码或排查挂载问题的人从这里开始。
 
 ## 一、项目概览
 
@@ -84,14 +84,14 @@ export function apply(ctx, config) { ... }
 
 - **读取**：`parsePatchText` 解析 profile 与 home 两层的 `insert` 行和 override 行；override 按层顺序应用（profile → home）。
 - **只写 profile**：新增、编辑、启停、重启、删除都只操作 `profiles/<profile>/cordis.patch.yml`。不存在“项目级/工作区级” MCP 配置层。
-- **有效配置**：`configEditor.configuration()` 可用时，profile 行的 `inherited + override` 覆盖文件读取值。
+- **有效配置**：直接读 profile / home 两份补丁做合并（`collectRows()`）；不再轮询 `configEditor.configuration()`。
 - **实时状态**：`pluginManager.listPlugins()` 按 `patchId` / `entryId` 匹配；`enabled` + `fiberPhase` 直接展示。
 - **新增**：向 profile 写入 `insert` 行（`yaml` 文档级编辑，保留注释与 `!!js`）。旧客户端传 `level: global/home` 会被拒绝。
-- **编辑**：profile 行且 `entry.fiber` 存在时用 `configEditor.edit()`；否则改写 profile YAML。未知字段会保留。
-- **启停 / 重启**：profile 行且 `patchId` 存在时用 `pluginManager.setPluginEnabled()`；不可寻址时回退到 profile YAML。
+- **编辑**：profile 行且 `entry.fiber` 存在时优先用 `configEditor.edit()`；0.3.x 提供 `editRow()` 时优先用它（允许编辑停用 / 启动失败 / 等待服务的行；`edit()` 对这类行会抛新校验错误）；`edit()` / `editRow()` 都失败时回退到 profile YAML 改写。未知字段保留；0.3.x 的 `expandTemplates` / `oauth` 等透传字段也保留。
+- **启停 / 重启**：profile 行且 `patchId` 存在时用 `pluginManager.setPluginEnabled()`；不可寻址时回退到 profile YAML。0.3.x 返回值 `application` 多了 `cancelled`（按失败处理）并可能给 `restart-required` / `overridden`（作为 warning 透传）。
 - **删除**：从 profile 删除 insert 行与同 id 的 override 行（包括 config override）。
 - **home 只读**：`~/.dsh/cordis.patch.yml` 的 insert/override 只参与读取与展示，标记 `level: 'home'` + `readOnlyReason: 'home'`；home 覆盖 profile 行时该 profile 行标记 `readOnlyReason: 'overridden-by-home'`。两类行都不允许编辑/启停/重启/删除，也不进入导出。路径区默认只显示当前 profile；仅当 home 层确实有 MCP 行或覆盖了 profile 行时，才显示 home 路径。
-- **字段**：`serverName` / `transport` / url / command / args / env / headers / cwd / `toolCallTimeoutMs` / `failOnStartupError` / `maxInstructionBytes` / `reconnect.*`。
+- **字段**：0.2.x：`serverName` / `transport` / url / command / args / env / headers / cwd / `toolCallTimeoutMs` / `failOnStartupError` / `maxInstructionBytes` / `reconnect.*`；0.3.x 追加 `startupTimeoutMs`、`closeTimeoutMs`（默认 5000，默认值不落盘）、`toolLoading`（`eager` 默认 / `on-demand`）。`expandTemplates`、`oauth` 及 `${credential:…}` 模板由 `mcpm-edit` 原样保留，但不随导出迁移。
 
 > **为什么不做 home 写入**：DSH 的 patch 顺序是 `bundle → profile → home → 命令行覆盖`，home 优先级更高，而 `pluginManager` / `configEditor` 只写 profile。插件再写 home 会产生“管理了但被覆盖”的状态，且绕过官方生命周期。跨 profile 共享应使用一个只 insert MCP 行的 bundle，或导出/导入。
 
@@ -113,8 +113,10 @@ export function apply(ctx, config) { ... }
 
 - 仅 POST。
 - 必须带 `x-dsh-plugin: dsh-mcp-manager`。
+- 带 `sec-fetch-site: cross-site` 的请求直接拒绝（403）。
 - `Origin` 与 `webServer.getOrigin()` 比较；不可用时回退到 host 比较。
-- 可选 token：`config.token` 或 `DSH_MCP_MANAGER_TOKEN`；写操作集合见 `WRITE_OPS`。
+- **0.3.0+ 路由准入**：`webServer.register({ kind: 'exact', path, auth: 'anonymous', handler })`。0.3.0 给具名路由加了 `auth` 准入，缺省 `required`（需要已认证 live Peer）→ 不写 `auth` 时请求会被 Connection 的 `webserver/authorize` 返回 401。`anonymous` 跳过 Peer 认证但仍走 Connection 的 `isTrustedRequest`（Host 必须是回环 / 绑定 IP / trustedHost，带 Origin 时同 authority，拒绝 `sec-fetch-site: cross-site`）。0.2.x 的 `WebRoute` 无 `auth` 字段，多余字段被忽略。
+- 可选 token：`config.token` 或 `DSH_MCP_MANAGER_TOKEN`；写操作集合见 `WRITE_OPS`。**0.3.0 适配不改 token 语义**：token 防的是非浏览器客户端 / 暴露端口后的写操作，`auth: 'anonymous'` 的 Host/Origin 栅栏防的是浏览器跨站与 DNS rebinding，二者互补。
 - token 只保护写操作；`mcpm-list` / `mcpm-tools` / `skill-list` 保持开放以便设置页渲染，其中 `mcpm-list` 会返回 `env` / `headers`。端口暴露场景应在网络层再加鉴权。
 - 1 MiB 请求体上限。
 - 所有文件写入经 `withWriteLock` 串行化。
@@ -129,6 +131,9 @@ export function apply(ctx, config) { ... }
 - `mcp_manager_add`
 
 工具描述面向模型；参数 DSL 用 `defineTool` 的 `parameters` 形式。新增字段时同步更新 `mcp_manager_add` 的参数。
+
+- **0.3.x**：`defineTool` 要求 `output: { schema, render }` 声明（本插件 4 个工具均已带）；`ToolsService` 不再有 `schemas()`，改用 `getAll()` / `get(name)` / `names()`。插件用 `listToolSchemas()` 统一读取：有 `getAll()` 用 `getAll()`，否则回退 0.2.x 的 `schemas()`。
+- 0.3.x 的插件兼容性由 `evaluatePluginCompatibility()` 判定：有 `engines.dsh` 时只看它并用 `semver.satisfies(v, range, { includePrerelease: true })`；因此要覆盖 0.3 预发布，范围必须写成 `>=0.2.1-rc.2 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0`（`<0.3.0` 在 includePrerelease 下不包含 `0.3.0-rc.4`）。
 
 ## 五、浏览器半
 
@@ -189,7 +194,9 @@ npm publish --registry=https://registry.npmjs.org
 - 本机 profile 若用 link/tarball，改回 registry 版本再 `pnpm install`。
 - `pnpm 11 minimumReleaseAge` 可能让 `@latest` 静默回退到旧版本；把新版本加入 `~/.dsh/profiles/<profile>/pnpm-workspace.yaml` 的 `minimumReleaseAgeExclude`（带版本号的 OR 范围）。
 - pnpm packument 缓存可能保留旧 dist-tags；删除 `%LOCALAPPDATA%\pnpm-cache\...\@xxxyz\dsh-mcp-manager.jsonl` 再试。
-- 版本要求：`engines.dsh = ">=0.2.1-rc.2 <0.3.0"`；不要把 `engines.dsh` 去掉后只留 `peerDependencies` 的旧范围，否则 DSH 0.2.1 会判定不兼容。该范围已覆盖并实测 `0.2.1-rc.5`。
+- 版本要求：`engines.dsh = ">=0.2.1-rc.2 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0"`；不要把 `engines.dsh` 去掉后只留 `peerDependencies` 的旧范围，否则 DSH 0.2.1 会判定不兼容。该范围已覆盖并实测 `0.2.1-rc.2`、`0.2.1-rc.5`、`0.2.2-rc.5`、`0.3.0-rc.4`。
+- 开发依赖：DSH `0.3.0-rc.4` + cordis `4.2.1` + React/ReactDOM `19.3.1`；安装用 `npm install --legacy-peer-deps`。0.3.x 的 `dsh-*` 包 peer 依赖较多，缺 `dsh-error` 等会直接导致测试加载失败——按报错把对应 `@deepseek-ai/dsh-*` 加进 devDependencies。
+- 0.3.x 客户端共享模块表提供的是 React 19.3（`ui-react` 行）；普通 `require('react')` 照旧可用，但 devDependencies 要对齐，别用已移除的 `ReactDOM.render` / `findDOMNode` / defaultProps 等。
 
 ## 九、维护注意
 

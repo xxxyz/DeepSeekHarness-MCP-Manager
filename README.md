@@ -38,17 +38,17 @@
 - **🔄 重启**：禁用 + 重新启用，自动重连并重新同步工具；实时等待 Loader 阶段变化
 - **💾 持久化**：写入**当前 profile**（`profiles/<profile>/cordis.patch.yml`），重启后保留；`~/.dsh/cordis.patch.yml` 的全局 home 行只读展示（可查看、不参与编辑/启停/导出）。路径区默认只显示当前 profile，仅当 home 层确实有 MCP 行（或覆盖了 profile 行）时才显示 home 路径。
 - **🩺 健康检查**：每台服务器实时工具数与 Loader 阶段；失败/零工具给出提示
-- **⚙️ 0.2.x 配置字段**：`cwd`、`toolCallTimeoutMs`、`failOnStartupError`、`maxInstructionBytes`、`reconnect.{enabled,initialDelayMs,maxDelayMs,maxAttempts}`
-- **📦 备份 / 恢复**：JSON 导出 / 导入，合并新增、已存在自动跳过
+- **⚙️ 0.2.x / 0.3.x 配置字段**：`cwd`、`toolCallTimeoutMs`、`failOnStartupError`、`maxInstructionBytes`、`reconnect.{enabled,initialDelayMs,maxDelayMs,maxAttempts}`；0.3.x 新增 `startupTimeoutMs`、`closeTimeoutMs`、`toolLoading`（`eager` / `on-demand`）。在 0.3.x 里手写的 `expandTemplates`、`oauth` 与 `${credential:…}` 模板在编辑后原样保留
+- **📦 备份 / 恢复**：JSON 导出 / 导入，合并新增、已存在自动跳过；导出含 0.3.x 新字段 `startupTimeoutMs` / `closeTimeoutMs` / `toolLoading`（`expandTemplates` / `oauth` 只在原配置中保留，不随导出迁移）
 - **🤖 模型工具**：宿主持久注册 4 个 `mcp_manager_*` 工具，模型可直接查询与操作 MCP 服务
 - **🧠 技能管理**：**设置 → Skills** 聚合全局与每个活动会话作用域的技能，按来源分组（项目根 / 运行时 / 扩展根 / 用户根 / 预置根 / 插件提供）；项目根、用户根与插件技能都能真正停用（global + 每个 agent scope 的 rank-0 override provider），状态持久化到 `dsh-skill-manager.json`，HMR 即时生效。**只做浏览与启停**：不提供新建 / 编辑 / 删除技能，那类改动请直接编辑 `SKILL.md` 文件
-- **🌐 HTTP API**：`POST /dsh-mcp-manager/api`（JSON `{op, args}` → `{ok, ...}`），供客户端与脚本调用。仅接受 POST、必须携带 `x-dsh-plugin: dsh-mcp-manager` 请求头、校验同源 Origin（curl 等本地脚本无需 Origin）
+- **🌐 HTTP API**：`POST /dsh-mcp-manager/api`（JSON `{op, args}` → `{ok, ...}`），供客户端与脚本调用。仅接受 POST、必须携带 `x-dsh-plugin: dsh-mcp-manager` 请求头、校验同源 Origin（curl 等本地脚本无需 Origin；带 `sec-fetch-site: cross-site` 的请求一律拒绝）。0.3.x 起 DSH 还会对这条路由做 Host/Origin 来源检查，路由以**匿名准入**注册，自带的这些闸门与可选 token 不变
 - **🎨 与 DSH 默认插件一致**：页面宽度、字号、卡片、状态 chip、开关、搜索框与对话框沿用 `--dsw-alias-*` 主题 token；中英文本地化经 Client locale 服务注册；对话框支持 Escape / 遮罩关闭 / 焦点还原
 - **📦 一键安装**：`dsh plugin --profile <profile> add` 一条命令装包 + 自动挂载（Windows / macOS / Linux）
 
 ## 🚀 安装
 
-**前置**：DSH `>= 0.2.1-rc.2 < 0.3`，Node.js ≥ 20、pnpm ≥ 9。
+**前置**：DSH `>= 0.2.1-rc.2`（0.2.x 与 0.3.x 两条线，见下方版本范围），Node.js ≥ 20、pnpm ≥ 9。
 
 ### 方式一 · dsh 命令安装（推荐）
 
@@ -81,7 +81,7 @@ dsh plugin --profile desktop add @xxxyz/dsh-mcp-manager@latest
 
 也可把 `~/.dsh/profiles/<profile>/package.json` 里的版本号改高后 `pnpm install`。改完**硬刷新浏览器**（Cmd/Ctrl+Shift+R）即可（client 改动无需重启 DSH）。
 
-> **版本要求**：本包声明 `engines.dsh = ">=0.2.1-rc.2 <0.3.0"`。在更旧的 DSH（如 0.1.x）上会被启动检查拒绝挂载；在 0.3+ 上需要按新契约升级。已在 **DSH 0.2.1-rc.2 ~ 0.2.2-rc.5** 上验证，范围无需调整。
+> **版本要求**：本包声明 `engines.dsh = ">=0.2.1-rc.2 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0"`。在更旧的 DSH（如 0.1.x）上会被启动检查拒绝挂载；0.2.1-rc.2 起至 0.3.x 的正式版与 RC 都在范围内（DSH 用 `includePrerelease` 语义判定，所以能匹配 `0.3.0-rc.4` 这类预发布）。已在 **DSH 0.2.1-rc.2 ~ 0.2.2-rc.5** 及 **0.3.0-rc.4** 上验证；0.4.x 需要按新契约升级。
 
 <details>
 <summary><b>常见问题</b></summary>
@@ -154,28 +154,30 @@ loader 行必须为 **`insert` 块**形式（DSH patch 方言中普通 `- id:` �
 
 ## 🏗️ 架构
 
-- **宿主端**（`src/index.ts` → `lib/index.js`，0.2.x 命名导出 `name` / `inject` / `Config` / `apply`）：
+- **宿主端**（`src/index.ts` → `lib/index.js`，命名导出 `name` / `inject` / `Config` / `apply`，0.2.x 与 0.3.x 通用）：
   - 硬依赖 `timer` / `fs` / `tools`。`skills` / `agents` / `webServer` 通过 `ctx.inject([...])` 可选接入（服务消失时注册自动清理）；`pluginManager` / `configEditor` / `settings` / `sandboxPolicy` 通过 `ctx.get` 探测能力后按需使用，缺失时回退到文档级 YAML 编辑。
-  - MCP：只写当前 profile；profile 行优先用 `configEditor` 落盘、`pluginManager` 启停；`~/.dsh/cordis.patch.yml` 的 home 行只读展示（home 优先级更高，管理器不改写）。补齐 0.2.x 配置字段。
+  - MCP：只写当前 profile；profile 行优先用 `configEditor` 落盘（0.3.x 有 `editRow()` 时优先用它，兼容停用/失败行）、`pluginManager` 启停（0.3.x 的 `cancelled` 视为失败，`restart-required` / `overridden` 作为 warning 透传）；`~/.dsh/cordis.patch.yml` 的 home 行只读展示（home 优先级更高，管理器不改写）。支持 0.2.x 与 0.3.x 的配置字段。
   - Skills：global provider + 每个 agent scope 的 rank-0 provider；`skill-list` 聚合 global、各 agent 作用域与用户技能目录。
-  - 注册 4 个模型工具（`ctx.tools.register(defineTool(...))`）与精确路由 `POST /dsh-mcp-manager/api`（`ctx.effect` 作用域化清理）。
+  - 注册 4 个模型工具（`ctx.tools.register(defineTool(...))`）与精确路由 `POST /dsh-mcp-manager/api`（`ctx.effect` 作用域化清理；路由声明 `auth: 'anonymous'`，0.3.x 上由 Connection 做 Host/Origin 来源检查，插件自带 POST / `x-dsh-plugin` / 同源 / `sec-fetch-site` / 可选 token 闸门）。
+  - 工具清单：0.3.x 的 `ToolsService` 已移除 `schemas()`，统一用 `ctx.tools.getAll()`；保留 0.2.x 的 `schemas()` 回退。
 - **浏览器端**（`lib/client.js`，ModuleLoader CJS bundle，module id = 包名）：
-  - `inject = ['slots','locale','timer']`；`ctx.locale.register('dsh.mcpManager', { zh, en })`。
+  - `inject = ['slots','locale','timer']`；`ctx.locale.register('dsh.mcpManager', { zh, en })`；`require('react')` 由 DSH 共享模块表提供（0.3.x 起为 React 19）。
   - 注册 **设置 → MCP 服务**（`settings.section`，order 16）与 **设置 → Skills**（order 17）。
   - 同源 `fetch('/dsh-mcp-manager/api')` 与宿主通信，不直接访问文件系统；样式只用 `--dsw-alias-*` token。
-- **loader 行**：由 `dsh plugin add` 的 bundle patch 自动插入，`client-modules` 服务按包名匹配并下发客户端 bundle。
+- **loader 行**：由 `dsh plugin add` 的 bundle patch 自动插入，`client-modules` 服务按包名匹配并下发客户端 bundle。0.3.x 起 `settings.section` 页面同时出现在 **设置** 与 **插件页**（插件详情 / bundle 页）。
 
 ## 🛠️ 开发
 
 ```bash
 npm install
 npm run build        # tsc -p tsconfig.json → lib/index.js（宿主端）
-npm test             # build + node --test（37 例）
+npm test             # build + node --test（46 例）
 npm run lint         # node --check lib/client.js && node --check lib/index.js
 ```
 
 - 宿主插件源码：`src/index.ts`；浏览器 bundle：`lib/client.js`（手写，无需构建）
 - 运行时依赖：`yaml`（文档级 YAML 编辑）与 `@deepseek-ai/schemastery`（Config）；`@deepseek-ai/dsh-tools` 由 DSH 运行时提供
+- 开发依赖按 **DSH 0.3.0-rc.4** + cordis 4.2.1 + React 19.3 生成，仅用于类型检查和测试；0.2.x 运行时的 `schemas()` 回退、`edit()` 回退与无 `auth` 字段的路由注册均有测试覆盖
 - 测试夹具：`tests/helpers.mjs`（fake Cordis ctx）；`tests/client.test.mjs` 用 ReactDOMServer 做渲染冒烟
 - 发布：`npm version patch && npm publish`（`prepublishOnly` 会自动构建并跑全部测试；scoped 包已配置 `publishConfig.access: public`）
 

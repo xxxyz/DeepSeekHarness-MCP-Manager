@@ -34,17 +34,17 @@
 - **🔄 Restart**: disable and re-enable, reconnect, and re-sync tools while watching the Loader phase.
 - **💾 Persistence**: writes to the **current profile** (`profiles/<profile>/cordis.patch.yml`) and survives restart. Rows from `~/.dsh/cordis.patch.yml` (global home) are listed read-only: visible, but not edited, toggled, or exported. The path area shows only the current profile unless the home layer actually has MCP rows (or overrides a profile row).
 - **🩺 Health**: live tool counts and Loader phases; failure and zero-tool states are called out.
-- **⚙️ 0.2.x fields**: `cwd`, `toolCallTimeoutMs`, `failOnStartupError`, `maxInstructionBytes`, `reconnect.{enabled,initialDelayMs,maxDelayMs,maxAttempts}`.
-- **📦 Backup / restore**: JSON export and import; imports add missing rows and skip existing ones.
+- **⚙️ 0.2.x / 0.3.x fields**: `cwd`, `toolCallTimeoutMs`, `failOnStartupError`, `maxInstructionBytes`, `reconnect.{enabled,initialDelayMs,maxDelayMs,maxAttempts}`; DSH 0.3.x adds `startupTimeoutMs`, `closeTimeoutMs`, and `toolLoading` (`eager` / `on-demand`). Hand-written `expandTemplates`, `oauth`, and `${credential:…}` templates on a 0.3.x row are preserved across edits.
+- **📦 Backup / restore**: JSON export and import; imports add missing rows and skip existing ones. Exports include the 0.3.x fields (`expandTemplates` / `oauth` stay in the original config and are not exported).
 - **🤖 Model tools**: four `mcp_manager_*` tools registered on the Host.
 - **🧠 Skills**: **Settings → Skills** aggregates the global registry and every live session scope, grouped by source (project root, runtime, custom root, user root, bundled root, plugin-provided). Project-root, user-root, and plugin skills can genuinely be disabled through rank-0 override providers in the global layer and each agent scope. State lives in `dsh-skill-manager.json` and applies immediately. **Browse and toggle only**: there is no create / edit / delete for skills — edit the `SKILL.md` file directly for that.
-- **🌐 HTTP API**: `POST /dsh-mcp-manager/api` with `{op, args}` → `{ok, ...}`. POST-only, requires `x-dsh-plugin: dsh-mcp-manager`, and validates the same-origin `Origin` (local scripts without an Origin still work).
+- **🌐 HTTP API**: `POST /dsh-mcp-manager/api` with `{op, args}` → `{ok, ...}`. POST-only, requires `x-dsh-plugin: dsh-mcp-manager`, and validates the same-origin `Origin` (local scripts without an Origin still work; requests with `sec-fetch-site: cross-site` are refused). On 0.3.x DSH also runs its Host/Origin fence on the route: the plugin registers with **anonymous admission**, while its own gates and optional token are unchanged.
 - **🎨 Host-consistent UI**: page width, type sizes, cards, status chips, switches, search fields, and dialogs use `--dsw-alias-*` theme tokens; Chinese and English go through the Client locale service; dialogs support Escape, backdrop close, and focus restore.
 - **📦 One-command install**: `dsh plugin --profile <profile> add` installs and mounts the bundle.
 
 ## 🚀 Install
 
-**Requirements**: DSH `>= 0.2.1-rc.2 < 0.3`, Node.js ≥ 20, pnpm ≥ 9.
+**Requirements**: DSH `>= 0.2.1-rc.2` (0.2.x and 0.3.x lines — see the version range below), Node.js ≥ 20, pnpm ≥ 9.
 
 ### Option 1 — dsh CLI (recommended)
 
@@ -73,7 +73,7 @@ dsh plugin --profile desktop add @xxxyz/dsh-mcp-manager@latest
 
 You can also raise the version in `~/.dsh/profiles/<profile>/package.json` and run `pnpm install`, then hard-refresh.
 
-> **Version requirement**: this package declares `engines.dsh = ">=0.2.1-rc.2 <0.3.0"`. Older DSH releases (0.1.x) refuse to mount it; 0.3+ needs an upgrade against the new contract. Verified on **DSH 0.2.1-rc.2 – 0.2.2-rc.5**; the range is unchanged.
+> **Version requirement**: this package declares `engines.dsh = ">=0.2.1-rc.2 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0"`. Older DSH releases (0.1.x) refuse to mount it; every 0.2.1-rc.2+ and 0.3.x release, prereleases included, is covered (DSH evaluates ranges with `includePrerelease`, which is what lets `0.3.0-rc.4` match). Verified on **DSH 0.2.1-rc.2 – 0.2.2-rc.5** and **0.3.0-rc.4**; 0.4.x needs an upgrade against the new contract.
 
 <details>
 <summary><b>FAQ</b></summary>
@@ -144,28 +144,30 @@ The bundle patch from `dsh plugin add` writes this row automatically.
 
 ## 🏗️ Architecture
 
-- **Host** (`src/index.ts` → `lib/index.js`, 0.2.x named exports `name` / `inject` / `Config` / `apply`):
+- **Host** (`src/index.ts` → `lib/index.js`, named exports `name` / `inject` / `Config` / `apply`, shared by 0.2.x and 0.3.x):
   - Hard dependencies: `timer`, `fs`, `tools`. `skills` / `agents` / `webServer` mount optionally through `ctx.inject([...])` (registrations follow the service lifetime); `pluginManager` / `configEditor` / `settings` / `sandboxPolicy` are probed with `ctx.get` and used when present, falling back to document-level YAML editing.
-  - MCP: writes only the current profile; profile rows prefer `configEditor` for writes and `pluginManager` for toggles; rows from `~/.dsh/cordis.patch.yml` are shown read-only because the home layer outranks profile and is not a supported write target.
+  - MCP: writes only the current profile; profile rows prefer `configEditor` for writes (on 0.3.x `editRow()` is used when present so disabled or failed rows can be edited too) and `pluginManager` for toggles (0.3.x `cancelled` is an error, `restart-required` / `overridden` pass through as warnings); rows from `~/.dsh/cordis.patch.yml` are shown read-only because the home layer outranks profile and is not a supported write target. Understands both 0.2.x and 0.3.x config fields.
   - Skills: one global provider plus one rank-0 provider per agent scope; `skill-list` aggregates the global layer, agent scopes, and user skill roots.
-  - Registers four model tools (`ctx.tools.register(defineTool(...))`) and the exact `POST /dsh-mcp-manager/api` route, both scoped through `ctx.effect`.
+  - Registers four model tools (`ctx.tools.register(defineTool(...))`) and the exact `POST /dsh-mcp-manager/api` route, both scoped through `ctx.effect`. The route declares `auth: 'anonymous'`; on 0.3.x DSH's Connection still enforces its Host/Origin fence, and the route keeps its own POST-only, `x-dsh-plugin`, same-origin, `sec-fetch-site`, and optional-token gates.
+  - Tool inventory: DSH 0.3.x removed `tools.schemas()`, so the plugin reads `ctx.tools.getAll()` and keeps `schemas()` as the 0.2.x fallback.
 - **Browser** (`lib/client.js`, ModuleLoader CJS bundle, module id = package name):
-  - `inject = ['slots','locale','timer']`; `ctx.locale.register('dsh.mcpManager', { zh, en })`.
+  - `inject = ['slots','locale','timer']`; `ctx.locale.register('dsh.mcpManager', { zh, en })`; `require('react')` comes from the DSH shared module table (React 19 since 0.3.x).
   - Registers **Settings → MCP servers** (`settings.section`, order 16) and **Settings → Skills** (order 17).
   - Talks to the Host over same-origin `fetch('/dsh-mcp-manager/api')`; never touches the filesystem; styles use only `--dsw-alias-*` tokens.
-- **Loader row**: inserted by the bundle patch; `client-modules` attaches the browser half by package name.
+- **Loader row**: inserted by the bundle patch; `client-modules` attaches the browser half by package name. On 0.3.x a `settings.section` page also appears on the **Plugins** page (plugin detail / bundle view).
 
 ## 🛠️ Development
 
 ```bash
 npm install
 npm run build        # tsc -p tsconfig.json → lib/index.js
-npm test             # build + node --test (37 tests)
+npm test             # build + node --test (46 tests)
 npm run lint         # node --check lib/client.js && node --check lib/index.js
 ```
 
 - Host source: `src/index.ts`; browser bundle: `lib/client.js` (hand-written, no build step).
 - Runtime dependencies: `yaml` (document-level editing) and `@deepseek-ai/schemastery` (Config); `@deepseek-ai/dsh-tools` is provided by the DSH runtime.
+- Dev dependencies are pinned to **DSH 0.3.0-rc.4**, cordis 4.2.1 and React 19.3 (type-check and tests only). The 0.2.x paths — `schemas()` fallback, `edit()` fallback and a route registration without `auth` — are covered by tests.
 - Test fixtures: `tests/helpers.mjs` (fake Cordis ctx); `tests/client.test.mjs` renders both pages with ReactDOMServer as a smoke test.
 - Release: `npm version patch && npm publish` (`prepublishOnly` builds and runs the full test suite; the scoped package sets `publishConfig.access: public`).
 

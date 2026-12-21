@@ -63,14 +63,27 @@ interface SandboxPolicyService {
   resolve(options: { mode: string }): Promise<unknown>
 }
 
+interface WebRoute {
+  kind: 'exact'
+  path: string
+  handler(req: HttpReq, res: HttpRes): void | Promise<void>
+  /** DSH 0.3.0+ admissions: omit → 'required'; 'anonymous' skips Peer auth (Connection still runs the Host/Origin fence). 0.2.x ignores it. */
+  auth?: 'anonymous' | 'required' | 'deny'
+}
+
 interface WebServerService {
   getOrigin?(): string
-  register(route: { kind: 'exact'; path: string; handler(req: HttpReq, res: HttpRes): void }): () => void
+  register(route: WebRoute): () => void
 }
+
+type ListedTool = { name: string; description?: string; parameters?: unknown }
 
 interface ToolsService {
   register(definition: ToolDefinition): () => void
-  schemas(scope?: unknown): Array<{ name: string; description?: string; parameters?: unknown }>
+  /** 0.2.x: flattened schema list. */
+  schemas?(scope?: unknown): ListedTool[]
+  /** 0.3.0+: every tool the root registry offers to the unscoped view. */
+  getAll?(scope?: unknown): readonly ListedTool[]
 }
 
 interface PluginInventoryEntry {
@@ -100,6 +113,8 @@ interface ConfigEditorEntry {
 interface ConfigEditorService {
   entries(): ConfigEditorEntry[]
   edit(entry: ConfigEditorEntry, change: (current: Record<string, unknown>, inherited: Record<string, unknown>) => Record<string, unknown>): Promise<void>
+  /** DSH 0.3.0+: like edit(), but also accepts a row that is disabled, failed or still waiting for a service. */
+  editRow?(entry: ConfigEditorEntry, change: (current: Record<string, unknown>, inherited: Record<string, unknown>) => Record<string, unknown>): Promise<void>
 }
 
 interface AgentLike {
@@ -507,8 +522,20 @@ function normalizeMcpConfig(input: Record<string, any>, current: Record<string, 
   const transport = (has(input, 'transport') ? input.transport : current.transport) === 'stdio' ? 'stdio' : 'streamable-http'
 
   const config: Record<string, any> = { ...current }
-  for (const key of ['serverName', 'transport', 'command', 'args', 'env', 'cwd', 'url', 'headers', 'toolCallTimeoutMs', 'failOnStartupError', 'maxInstructionBytes', 'reconnect']) {
+  // DSH 0.2.x and 0.3.x fields this manager owns. Keys are removed before being
+  // rebuilt so switching transport / clearing a field really clears it.
+  for (const key of [
+    'serverName', 'transport', 'command', 'args', 'env', 'cwd', 'url', 'headers',
+    'toolCallTimeoutMs', 'startupTimeoutMs', 'closeTimeoutMs', 'failOnStartupError',
+    'maxInstructionBytes', 'toolLoading', 'reconnect',
+  ]) {
     delete config[key]
+  }
+  // Opaque pass-through for fields written by the 0.3.x manager or hand edits
+  // (e.g. credential templates, OAuth). They survive an edit untouched.
+  for (const key of ['expandTemplates', 'oauth']) {
+    const value = has(input, key) ? input[key] : current[key]
+    if (value !== undefined) config[key] = value
   }
   config.serverName = serverName
   config.transport = transport
@@ -532,6 +559,16 @@ function normalizeMcpConfig(input: Record<string, any>, current: Record<string, 
 
   const timeout = optionalNumber(input, current, 'toolCallTimeoutMs', 1, 24 * 60 * 60 * 1000)
   if (timeout !== undefined && timeout !== 60_000) config.toolCallTimeoutMs = timeout
+  // DSH 0.3.x additions (mcp-client defaults: no startup budget, 5000 ms close).
+  const startupTimeout = optionalNumber(input, current, 'startupTimeoutMs', 1, 24 * 60 * 60 * 1000)
+  if (startupTimeout !== undefined) config.startupTimeoutMs = startupTimeout
+  const closeTimeout = optionalNumber(input, current, 'closeTimeoutMs', 1, 24 * 60 * 60 * 1000)
+  if (closeTimeout !== undefined && closeTimeout !== 5000) config.closeTimeoutMs = closeTimeout
+  const toolLoadingRaw = String(has(input, 'toolLoading') ? input.toolLoading : current.toolLoading ?? '').trim().toLowerCase()
+  if (toolLoadingRaw !== '' && toolLoadingRaw !== 'eager') {
+    if (toolLoadingRaw !== 'on-demand') throw new Error('toolLoading must be eager or on-demand')
+    config.toolLoading = 'on-demand'
+  }
   const failOnStartupError = optionalBoolean(input, current, 'failOnStartupError')
   if (failOnStartupError === true) config.failOnStartupError = true
   const maxInstructionBytes = optionalNumber(input, current, 'maxInstructionBytes', 1, 4 * 1024 * 1024)
@@ -1187,13 +1224,20 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
     return live.find((e) => e.patchId === entryId) || live.find((e) => e.patchId === tail) || live.find((e) => e.entryId === entryId) || live.find((e) => e.entryId.endsWith(':' + tail))
   }
 
+  function listToolSchemas(): ListedTool[] {
+    // DSH 0.3.0 replaced `ctx.tools.schemas()` with the root registry's `getAll()`.
+    if (typeof tools.getAll === 'function') return [...tools.getAll()]
+    if (typeof tools.schemas === 'function') return tools.schemas()
+    return []
+  }
+
   async function mcpmList() {
     const p = await paths()
     const collected = await collectRows()
     const live = await listLive()
     const toolCounts: Record<string, number> = {}
     try {
-      for (const schema of tools.schemas()) {
+      for (const schema of listToolSchemas()) {
         const m = String(schema?.name || '').match(/^mcp__([A-Za-z0-9_-]+)__/)
         if (m) toolCounts[m[1]] = (toolCounts[m[1]] || 0) + 1
       }
@@ -1260,9 +1304,14 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
         headers: row.config.headers || null,
         cwd: row.config.cwd || null,
         toolCallTimeoutMs: row.config.toolCallTimeoutMs || null,
+        startupTimeoutMs: row.config.startupTimeoutMs || null,
+        closeTimeoutMs: row.config.closeTimeoutMs || null,
+        toolLoading: row.config.toolLoading || 'eager',
         failOnStartupError: row.config.failOnStartupError === true,
         maxInstructionBytes: row.config.maxInstructionBytes || null,
         reconnect: row.config.reconnect || null,
+        ...(row.config.expandTemplates !== undefined ? { expandTemplates: row.config.expandTemplates } : {}),
+        ...(row.config.oauth !== undefined ? { oauth: row.config.oauth } : {}),
         level: row.level,
         disabled: row.disabled,
         live: row.live || null,
@@ -1344,8 +1393,13 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
       try {
         const entry = editor.entries().find((e) => String(e.options?.id) === id)
         if (entry && entry.fiber) {
+          // 0.3.0+: editRow() also accepts rows that are disabled, failed or
+          // still waiting for a service; edit() keeps the strict live schema check.
+          const apply = typeof editor.editRow === 'function'
+            ? editor.editRow.bind(editor)
+            : editor.edit.bind(editor)
           await withWriteLock(async () => {
-            await editor.edit(entry, () => nextConfig)
+            await apply(entry, () => nextConfig)
           })
           return { ok: true }
         }
@@ -1401,6 +1455,7 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
     if (manager?.setPluginEnabled && entry?.patchId) {
       const result = await manager.setPluginEnabled(entry.entryId, enabled)
       if (result.application === 'failed') return { ok: false, error: result.error?.diagnostic || 'plugin manager rejected the change' }
+      if (result.application === 'cancelled') return { ok: false, error: result.error?.diagnostic || 'plugin manager cancelled the change' }
       const applied = result.application === 'applied'
       return {
         ok: true,
@@ -1434,12 +1489,16 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
       if (entry.enabled) {
         const off = await manager.setPluginEnabled(entry.entryId, false)
         if (off.application === 'failed') return { ok: false, error: off.error?.diagnostic || 'plugin manager rejected the restart' }
+        if (off.application === 'cancelled') return { ok: false, error: off.error?.diagnostic || 'plugin manager cancelled the restart' }
         await waitForLive(id, false, 5000)
       }
       const result = await manager.setPluginEnabled(entry.entryId, true)
       if (result.application === 'failed') return { ok: false, error: result.error?.diagnostic || 'plugin manager rejected the restart' }
+      if (result.application === 'cancelled') return { ok: false, error: result.error?.diagnostic || 'plugin manager cancelled the restart' }
       const on = await waitForLive(id, true, 5000)
-      return on ? { ok: true } : { ok: true, warning: 'loader did not report the service as active within 5 seconds' }
+      if (on) return { ok: true }
+      if (result.application === 'restart-required') return { ok: true, warning: 'restart required for this change' }
+      return { ok: true, warning: 'loader did not report the service as active within 5 seconds' }
     }
 
     const abs = await profilePatch()
@@ -1494,9 +1553,9 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
     const serverName = String(args.serverName || '').trim()
     if (!serverName) return { ok: false, error: 'serverName is required' }
     const prefix = 'mcp__' + serverName + '__'
-    let schemas: Array<{ name: string; description?: string; parameters?: unknown }> = []
+    let schemas: ListedTool[] = []
     try {
-      schemas = tools.schemas()
+      schemas = listToolSchemas()
     } catch (e) {
       return { ok: false, error: message(e) }
     }
@@ -1546,9 +1605,14 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
         headers: r.headers || undefined,
         cwd: r.cwd || undefined,
         toolCallTimeoutMs: r.toolCallTimeoutMs || undefined,
+        startupTimeoutMs: r.startupTimeoutMs || undefined,
+        closeTimeoutMs: r.closeTimeoutMs || undefined,
+        toolLoading: r.toolLoading && r.toolLoading !== 'eager' ? r.toolLoading : undefined,
         failOnStartupError: r.failOnStartupError || undefined,
         maxInstructionBytes: r.maxInstructionBytes || undefined,
         reconnect: r.reconnect || undefined,
+        ...(r.expandTemplates !== undefined ? { expandTemplates: r.expandTemplates } : {}),
+        ...(r.oauth !== undefined ? { oauth: r.oauth } : {}),
         level: 'profile',
         disabled: r.disabled,
       }))
@@ -1698,6 +1762,9 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
       env: { type: 'string', description: 'Extra env vars as key=value lines (stdio).' },
       cwd: { type: 'string', description: 'Working directory for a stdio server.' },
       toolCallTimeoutMs: { type: 'number', description: 'Per-call timeout in ms (default 60000).' },
+      startupTimeoutMs: { type: 'number', description: 'Startup budget in ms (DSH 0.3.x; unset by default).' },
+      closeTimeoutMs: { type: 'number', description: 'Close timeout in ms (DSH 0.3.x; default 5000).' },
+      toolLoading: { type: 'string', description: 'DSH 0.3.x tool loading: eager (default) or on-demand.' },
       failOnStartupError: { type: 'boolean', description: 'Reject activation when the initial connection fails.' },
     },
     output: { schema: { type: 'string' }, render: (_a, value) => text(value) },
@@ -1715,6 +1782,11 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
     child.effect(() => server.register({
       kind: 'exact',
       path: '/dsh-mcp-manager/api',
+      // DSH 0.3.0+ gates named routes on `auth` and defaults to 'required'.
+      // 'anonymous' keeps the plugin's own gates (POST-only, x-dsh-plugin,
+      // same-origin Origin, optional x-dsh-token); Connection still enforces
+      // its Host/Origin/source fence for anonymous routes.
+      auth: 'anonymous',
       handler: async (req, res) => {
         const header = (key: string): string => {
           const value = req.headers?.[key]
@@ -1752,6 +1824,13 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
             res.end(JSON.stringify({ ok: false, error: 'cross-origin request rejected' }))
             return
           }
+        }
+        // 0.3.x Connection already refuses sec-fetch-site: cross-site; keep the
+        // same fence locally so the route's own behaviour does not depend on it.
+        if (String(header('sec-fetch-site')).toLowerCase() === 'cross-site') {
+          res.writeHead(403, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: false, error: 'cross-site request rejected' }))
+          return
         }
 
         const readBody = () => new Promise<string>((resolve, reject) => {
