@@ -199,3 +199,213 @@ test('skill-toggle can disable and re-enable a user-level filesystem skill', asy
     delete process.env.DSH_MCP_MANAGER_SKILLS_DIR
   }
 })
+
+// ---------------------------------------------------------------------------
+// Audit fixes (batch 1 + 2): corrupt state file must never be treated as empty
+// or overwritten, and skill-list must report partial/errored snapshots.
+// ---------------------------------------------------------------------------
+
+const STATE_FILE = (home) => join(home, 'profiles', 'web', 'dsh-skill-manager.json')
+
+test('corrupt skill state file: list reports an error instead of claiming everything is enabled', async () => {
+  for (const broken of ['{broken', 'null', '[]', '{"disabledSkills":"writing-plans"}', '{"version":1}', '']) {
+    const home = freshHome('dsh-skm-')
+    const skills = makeSkills()
+    skills.seed('writing-plans', { description: 'Plan docs', source: 'superpowers', provider: 'superpowers' })
+    const files = new Map([[STATE_FILE(home), broken]])
+    const ctx = apply(home, skills, files)
+    const result = await call(ctx._route(), { op: 'skill-list', args: {} })
+    assert.equal(result.json.ok, false, `corrupt state (${JSON.stringify(broken)}) must not look like a clean list`)
+    assert.equal(result.json.complete, false)
+    assert.match(result.json.error, /skill state file/)
+    assert.equal(result.json.warning, result.json.error, 'warning is available for UIs that render ok:true style notices')
+    assert.equal(result.json.stateError, result.json.error)
+    assert.ok(result.json.errors.some((e) => /skill state file/.test(e)))
+    assert.ok(Array.isArray(result.json.skills), 'available skills are still returned')
+    const row = result.json.skills.find((entry) => entry.name === 'writing-plans')
+    assert.ok(row)
+    assert.equal(row.disabled, false, 'unknown state is reported, not guessed')
+    assert.equal(ctx._files.get(STATE_FILE(home)), broken, 'the original bytes are preserved verbatim')
+  }
+})
+
+test('skill-toggle refuses to write while the state file is unreadable (either direction)', async () => {
+  for (const enabled of [false, true]) {
+    const home = freshHome('dsh-skm-')
+    const skills = makeSkills()
+    skills.seed('writing-plans', { description: 'Plan docs', source: 'superpowers', provider: 'superpowers' })
+    // Both a truncated file and syntactically valid JSON of the wrong shape
+    // block both toggle directions.
+    const seed = enabled ? '{"version":1,"disabledSkills":' : '{broken'
+    const files = new Map([[STATE_FILE(home), seed]])
+    const ctx = apply(home, skills, files)
+    const result = await call(ctx._route(), { op: 'skill-toggle', args: { name: 'writing-plans', enabled } })
+    assert.equal(result.json.ok, false, `toggle enabled=${enabled}`)
+    assert.match(result.json.error, /cannot update disabled skills: skill state file/)
+    assert.match(result.json.error, /not valid JSON/)
+    assert.equal(ctx._files.get(STATE_FILE(home)), seed, 'state file is byte-for-byte untouched')
+    const listed = await call(ctx._route(), { op: 'skill-list', args: {} })
+    const row = listed.json.skills.find((entry) => entry.name === 'writing-plans')
+    assert.equal(row.provider, 'superpowers')
+    assert.equal(row.disabled, false, 'no in-memory override was installed')
+  }
+})
+
+test('skill state: a missing file is still an empty list, and read errors other than not-found are surfaced', async () => {
+  const home = freshHome('dsh-skm-')
+  const skills = makeSkills()
+  skills.seed('writing-plans', { description: 'Plan docs', source: 'superpowers', provider: 'superpowers' })
+  let ctx = apply(home, skills)
+  let result = await call(ctx._route(), { op: 'skill-list', args: {} })
+  assert.equal(result.json.ok, true)
+  assert.equal(result.json.complete, true)
+  assert.equal(result.json.error, undefined)
+  assert.equal(result.json.warning, undefined)
+  assert.equal(ctx._files.has(STATE_FILE(home)), false, 'listing does not create a state file')
+  result = await call(ctx._route(), { op: 'skill-toggle', args: { name: 'writing-plans', enabled: false } })
+  assert.equal(result.json.ok, true)
+  assert.match(ctx._files.get(STATE_FILE(home)), /writing-plans/)
+
+  // EACCES-style failures must not be mistaken for "no disabled skills".
+  const home2 = freshHome('dsh-skm-')
+  const files = new Map([[STATE_FILE(home2), '{"version":1,"disabledSkills":[]}']])
+  const ctx2 = makeCtx(home2, files, { skills: makeSkills() })
+  const originalRead = ctx2.fs.readText
+  ctx2.fs.readText = async (path, ...rest) => {
+    if (String(path) === STATE_FILE(home2)) {
+      const error = new Error('permission denied')
+      error.code = 'EACCES'
+      throw error
+    }
+    return originalRead(path, ...rest)
+  }
+  plugin.apply(ctx2)
+  result = await call(ctx2._route(), { op: 'skill-list', args: {} })
+  assert.equal(result.json.ok, false)
+  assert.equal(result.json.complete, false)
+  assert.match(result.json.error, /skill state file could not be read: permission denied/)
+  assert.equal(files.get(STATE_FILE(home2)), '{"version":1,"disabledSkills":[]}', 'unreadable file is not overwritten')
+  result = await call(ctx2._route(), { op: 'skill-toggle', args: { name: 'anything', enabled: false } })
+  assert.equal(result.json.ok, false)
+  assert.match(result.json.error, /cannot update disabled skills: skill state file could not be read: permission denied/)
+})
+
+test('skill state: a well-formed state with disabled skills still restores overrides and completes', async () => {
+  const home = freshHome('dsh-skm-')
+  const skills = makeSkills()
+  skills.seed('writing-plans', { description: 'Plan docs', source: 'superpowers', provider: 'superpowers' })
+  const files = new Map([[STATE_FILE(home), JSON.stringify({ version: 1, disabledSkills: ['writing-plans'] })]])
+  const ctx = apply(home, skills, files)
+  const result = await call(ctx._route(), { op: 'skill-list', args: {} })
+  assert.equal(result.json.ok, true)
+  assert.equal(result.json.complete, true)
+  const row = result.json.skills.find((entry) => entry.name === 'writing-plans')
+  assert.equal(row.disabled, true)
+  assert.equal(row.provider, OVERRIDE)
+  assert.equal(result.json.warning, undefined)
+})
+
+test('skill-list reports an incomplete global snapshot as incomplete with rows preserved', async () => {
+  const home = freshHome('dsh-skm-')
+  const skills = makeSkills()
+  skills.seed('brainstorming', { description: 'Idea design', source: 'superpowers', provider: 'superpowers' })
+  const snapshot = skills.snapshot
+  skills.snapshot = async (options) => {
+    const snap = await snapshot(options)
+    return { ...snap, complete: false, errors: ['provider scanner timed out'] }
+  }
+  const ctx = apply(home, skills)
+  const result = await call(ctx._route(), { op: 'skill-list', args: {} })
+  assert.equal(result.json.ok, true, 'the partial listing is still usable')
+  assert.equal(result.json.complete, false)
+  assert.match(result.json.warning, /global skill snapshot is incomplete: provider scanner timed out/)
+  assert.ok(result.json.errors.some((e) => /provider scanner timed out/.test(e)))
+  assert.deepEqual(result.json.skills.map((entry) => entry.name), ['brainstorming'])
+})
+
+test('skill-list reports a failed global snapshot and still returns what the other sources offer', async () => {
+  const home = freshHome('dsh-skm-')
+  const skills = makeSkills()
+  skills.seed('brainstorming', { description: 'Idea design', source: 'superpowers', provider: 'superpowers' })
+  skills.snapshot = async () => { throw new Error('registry unavailable') }
+  const ctx = apply(home, skills)
+  const result = await call(ctx._route(), { op: 'skill-list', args: {} })
+  assert.equal(result.json.ok, true)
+  assert.equal(result.json.complete, false)
+  assert.match(result.json.warning, /global skill snapshot failed: registry unavailable/)
+})
+
+// Fake agent whose scoped skills view is driven by its own service.
+function makeAgentsService(agents) {
+  return { list: () => agents }
+}
+function makeAgent(id, service) {
+  return {
+    id,
+    ctx: {
+      get(name) { return name === 'skills' ? service : undefined },
+      inject(deps, callback) {
+        const child = {
+          get(name) { return name === 'skills' ? service : undefined },
+          get skills() { return service },
+          effect(fn) { return fn() },
+          on() {},
+        }
+        callback(child)
+        return { dispose() {} }
+      },
+      effect(fn) { return fn() },
+      on() {},
+    },
+  }
+}
+
+test('skill-list aggregates agent snapshots: one incomplete or failing agent makes complete false', async () => {
+  const home = freshHome('dsh-skm-')
+  const globalSkills = makeSkills()
+  globalSkills.seed('global-skill', { description: 'Global', source: 'superpowers', provider: 'superpowers' })
+  const readScoped = (definition) => ({
+    registerProvider() {},
+    async snapshot(options) {
+      if (definition.throw) throw new Error(definition.throw)
+      return { skills: definition.skills, complete: definition.complete, ...(definition.errors ? { errors: definition.errors } : {}) }
+    },
+    async get() { return undefined },
+  })
+  const okAgent = makeAgent('agent-ok', readScoped({
+    complete: true,
+    skills: [{ name: 'agent-ok-skill', description: 'OK', invocation: { modelInvocable: true, userInvocable: true }, source: 'user-dsh', provider: 'filesystem' }],
+  }))
+  const partialAgent = makeAgent('agent-partial', readScoped({
+    complete: false,
+    errors: ['one provider failed'],
+    skills: [{ name: 'agent-partial-skill', description: 'Partial', invocation: { modelInvocable: true, userInvocable: true }, source: 'user-dsh', provider: 'filesystem' }],
+  }))
+  let ctx = makeCtx(home, new Map(), { skills: globalSkills, services: { agents: makeAgentsService([okAgent]) } })
+  plugin.apply(ctx)
+  let result = await call(ctx._route(), { op: 'skill-list', args: {} })
+  assert.equal(result.json.ok, true)
+  assert.equal(result.json.complete, true, 'all reachable snapshots complete')
+  assert.equal(result.json.agents, 1)
+  assert.deepEqual(result.json.skills.map((s) => s.name).sort(), ['agent-ok-skill', 'global-skill'])
+  assert.equal(result.json.warning, undefined)
+
+  ctx = makeCtx(home, new Map(), { skills: globalSkills, services: { agents: makeAgentsService([okAgent, partialAgent]) } })
+  plugin.apply(ctx)
+  result = await call(ctx._route(), { op: 'skill-list', args: {} })
+  assert.equal(result.json.ok, true)
+  assert.equal(result.json.complete, false, 'a reachable incomplete agent snapshot is surfaced')
+  assert.equal(result.json.agents, 2)
+  assert.match(result.json.warning, /agent skill snapshot is incomplete: one provider failed/)
+  assert.deepEqual(result.json.skills.map((s) => s.name).sort(), ['agent-ok-skill', 'agent-partial-skill', 'global-skill'])
+
+  const failingAgent = makeAgent('agent-fail', readScoped({ throw: 'scope disposed' }))
+  ctx = makeCtx(home, new Map(), { skills: globalSkills, services: { agents: makeAgentsService([failingAgent]) } })
+  plugin.apply(ctx)
+  result = await call(ctx._route(), { op: 'skill-list', args: {} })
+  assert.equal(result.json.ok, true)
+  assert.equal(result.json.complete, false)
+  assert.equal(result.json.agents, 1)
+  assert.match(result.json.warning, /agent skill snapshot failed: scope disposed/)
+  assert.deepEqual(result.json.skills.map((s) => s.name), ['global-skill'], 'global rows survive an agent failure')
+})

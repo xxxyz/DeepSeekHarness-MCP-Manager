@@ -13,3 +13,6 @@ Thumbs.db
 
 # Local-only release tooling (scripts/release-notes.mjs + releases.json)
 scripts/
+
+# AgentTeams runtime bookkeeping (not part of the package)
+.agent-teams/

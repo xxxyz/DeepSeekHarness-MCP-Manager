@@ -1,0 +1,36 @@
+name: CI
+
+# Minimal verification gate: every push (any branch) and every pull request
+# runs a clean install from the lockfile, then the same commands documented for
+# local development. No publish / release step lives here on purpose.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          # Node 24 is the verified development baseline; package.json still
+          # declares engines.node >= 20 for consumers.
+          node-version: 24
+          cache: npm
+      # DSH 0.3.x devDependencies have dense peer requirements; the documented
+      # install uses --legacy-peer-deps (see docs/developer-guide.md).
+      - name: Install from lockfile
+        run: npm ci --legacy-peer-deps --ignore-scripts
+      - name: Test (build + node --test)
+        run: npm test
+      - name: Lint (node --check both halves)
+        run: npm run lint

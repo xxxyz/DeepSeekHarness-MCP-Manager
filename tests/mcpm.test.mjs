@@ -525,10 +525,11 @@ test('mcpm-set-enabled passes through restart-required as a warning', async () =
   assert.match(result.json.warning, /restart/)
 })
 
-test('mcpm-edit prefers configEditor.editRow() on 0.3.x for disabled/failed rows', async () => {
+test('mcpm-edit prefers configEditor.editRow() on 0.3.x for disabled/failed rows without a fiber', async () => {
   const home = freshHome('dsh-mcp-')
   const calls = []
-  const entry = { options: { id: 'mcp-cfg2', name: MCP, config: { serverName: 'cfg2', transport: 'stdio', command: 'old', disabled: true } }, fiber: { state: 2 } }
+  // In 0.3.x a disabled or failed row is addressable but has no live fiber.
+  const entry = { options: { id: 'mcp-cfg2', name: MCP, config: { serverName: 'cfg2', transport: 'stdio', command: 'old', disabled: true } } }
   const configEditor = {
     entries() { return [entry] },
     async edit() { calls.push('edit'); throw new Error('row is disabled') },
@@ -536,9 +537,11 @@ test('mcpm-edit prefers configEditor.editRow() on 0.3.x for disabled/failed rows
   }
   const ctx = apply(home, { services: { configEditor } })
   await call(ctx._route(), { op: 'mcpm-add', args: { serverName: 'cfg2', transport: 'stdio', command: 'old' } })
+  const before = ctx._files.get(PROFILE_PATCH(home))
   const result = await call(ctx._route(), { op: 'mcpm-edit', args: { id: 'mcp-cfg2', serverName: 'cfg2', transport: 'stdio', command: 'new' } })
   assert.equal(result.json.ok, true)
   assert.deepEqual(calls.map((c) => typeof c === 'string' ? c : c.command), ['editRow', 'new'])
+  assert.equal(ctx._files.get(PROFILE_PATCH(home)), before, 'configEditor path does not rewrite the YAML directly')
 })
 
 test('mcpm-edit falls back to edit() when editRow() is absent (0.2.x)', async () => {
@@ -551,8 +554,713 @@ test('mcpm-edit falls back to edit() when editRow() is absent (0.2.x)', async ()
   }
   const ctx = apply(home, { services: { configEditor } })
   await call(ctx._route(), { op: 'mcpm-add', args: { serverName: 'cfg3', transport: 'stdio', command: 'old' } })
+  const before = ctx._files.get(PROFILE_PATCH(home))
   const result = await call(ctx._route(), { op: 'mcpm-edit', args: { id: 'mcp-cfg3', serverName: 'cfg3', transport: 'stdio', command: 'new' } })
   assert.equal(result.json.ok, true)
   assert.equal(calls.length, 1)
   assert.equal(calls[0].command, 'new')
+  assert.equal(ctx._files.get(PROFILE_PATCH(home)), before, 'configEditor path does not rewrite the YAML directly')
+})
+
+// ---------------------------------------------------------------------------
+// Audit fixes (batch 1 + 2): configEditor routing, error reporting, write
+// serialization, list completeness, tool parity, export, body decoding, args.
+// ---------------------------------------------------------------------------
+
+// Capture the model-facing tool definitions registered by apply().
+function captureApply(home, { tools = {}, services } = {}) {
+  const captured = new Map()
+  const registry = {
+    register(def) {
+      captured.set(def.name, def)
+      return () => {}
+    },
+    getAll: () => [],
+    ...tools,
+  }
+  const ctx = apply(home, { tools: registry, ...(services ? { services } : {}) })
+  return { ctx, captured }
+}
+
+test('mcpm-edit still prefers editRow() for an active row when both editor methods exist', async () => {
+  const home = freshHome('dsh-mcp-')
+  const calls = []
+  const entry = { options: { id: 'mcp-active', name: MCP, config: { serverName: 'active', transport: 'stdio', command: 'old' } }, fiber: { state: 2 } }
+  const configEditor = {
+    entries() { return [entry] },
+    async edit() { calls.push('edit'); throw new Error('edit() must not be used when editRow() exists') },
+    async editRow(target, change) { calls.push('editRow'); calls.push(change(target.options.config, {})) },
+  }
+  const { ctx } = captureApply(home, { services: { configEditor } })
+  await call(ctx._route(), { op: 'mcpm-add', args: { serverName: 'active', transport: 'stdio', command: 'old' } })
+  const before = ctx._files.get(PROFILE_PATCH(home))
+  const result = await call(ctx._route(), { op: 'mcpm-edit', args: { id: 'mcp-active', serverName: 'active', transport: 'stdio', command: 'new' } })
+  assert.equal(result.json.ok, true)
+  assert.deepEqual(calls.map((c) => (typeof c === 'string' ? c : c.command)), ['editRow', 'new'])
+  assert.equal(ctx._files.get(PROFILE_PATCH(home)), before, 'YAML untouched when editRow() accepted the change')
+})
+
+test('mcpm-edit writes YAML when configEditor has no unique entry or no usable method for the row', async () => {
+  const cases = [
+    {
+      label: 'no entry for the id',
+      configEditor: { entries: () => [{ options: { id: 'mcp-other' }, fiber: { state: 2 } }], async editRow() { throw new Error('must not be called') }, async edit() { throw new Error('must not be called') } },
+    },
+    {
+      label: 'duplicate entries for the id',
+      configEditor: { entries: () => [
+        { options: { id: 'mcp-cfg-yaml' }, fiber: { state: 2 } },
+        { options: { id: 'mcp-cfg-yaml' }, fiber: { state: 2 } },
+      ], async editRow() { throw new Error('must not be called') } },
+    },
+    {
+      label: '0.2.x editor without editRow() and without a fiber',
+      configEditor: { entries: () => [{ options: { id: 'mcp-cfg-yaml' } }], async edit() { throw new Error('must not be called') } },
+    },
+  ]
+  for (const { label, configEditor } of cases) {
+    const home = freshHome('dsh-mcp-')
+    const { ctx } = captureApply(home, { services: { configEditor } })
+    await call(ctx._route(), { op: 'mcpm-add', args: { serverName: 'cfg-yaml', transport: 'stdio', command: 'old' } })
+    const result = await call(ctx._route(), { op: 'mcpm-edit', args: { id: 'mcp-cfg-yaml', serverName: 'cfg-yaml', transport: 'stdio', command: 'new' } })
+    assert.equal(result.json.ok, true, label)
+    assert.match(ctx._files.get(PROFILE_PATCH(home)), /command: new/, label)
+  }
+})
+
+test('mcpm-edit reports a rejected editRow() as an error and never falls back to YAML', async () => {
+  const home = freshHome('dsh-mcp-')
+  const calls = []
+  const entry = { options: { id: 'mcp-reject', name: MCP, config: { serverName: 'reject', transport: 'stdio', command: 'old' } } }
+  const configEditor = {
+    entries() { return [entry] },
+    async edit() { calls.push('edit'); return undefined },
+    async editRow() { calls.push('editRow'); throw new Error('schema rejected: unknown option') },
+  }
+  const { ctx } = captureApply(home, { services: { configEditor } })
+  await call(ctx._route(), { op: 'mcpm-add', args: { serverName: 'reject', transport: 'stdio', command: 'old' } })
+  const before = ctx._files.get(PROFILE_PATCH(home))
+  const result = await call(ctx._route(), { op: 'mcpm-edit', args: { id: 'mcp-reject', serverName: 'reject', transport: 'stdio', command: 'new', unknownField: 'x' } })
+  assert.equal(result.json.ok, false)
+  assert.equal(result.json.error, 'schema rejected: unknown option')
+  assert.equal(result.json.warning, undefined, 'no ok-with-warning fallback')
+  assert.deepEqual(calls, ['editRow'], 'edit() and YAML are not tried after editRow() rejects')
+  assert.equal(ctx._files.get(PROFILE_PATCH(home)), before, 'rejected edit leaves the YAML byte-for-byte untouched')
+})
+
+test('mcpm-edit reports a rejecting edit() on 0.2.x as an error without YAML fallback', async () => {
+  const home = freshHome('dsh-mcp-')
+  const calls = []
+  const entry = { options: { id: 'mcp-reject2', name: MCP, config: { serverName: 'reject2', transport: 'stdio', command: 'old' } }, fiber: { state: 2 } }
+  const configEditor = {
+    entries() { return [entry] },
+    async edit() { calls.push('edit'); throw new Error('invalid configuration') },
+  }
+  const { ctx } = captureApply(home, { services: { configEditor } })
+  await call(ctx._route(), { op: 'mcpm-add', args: { serverName: 'reject2', transport: 'stdio', command: 'old' } })
+  const before = ctx._files.get(PROFILE_PATCH(home))
+  const result = await call(ctx._route(), { op: 'mcpm-edit', args: { id: 'mcp-reject2', serverName: 'reject2', transport: 'stdio', command: 'new' } })
+  assert.equal(result.json.ok, false)
+  assert.equal(result.json.error, 'invalid configuration')
+  assert.deepEqual(calls, ['edit'])
+  assert.equal(ctx._files.get(PROFILE_PATCH(home)), before)
+})
+
+test('mcpm-edit reports a synchronous throw from editRow() as an error', async () => {
+  const home = freshHome('dsh-mcp-')
+  const entry = { options: { id: 'mcp-sync', name: MCP, config: { serverName: 'sync', transport: 'stdio', command: 'old' } } }
+  const configEditor = {
+    entries() { return [entry] },
+    editRow() { throw new Error('synchronous validation failure') },
+  }
+  const { ctx } = captureApply(home, { services: { configEditor } })
+  await call(ctx._route(), { op: 'mcpm-add', args: { serverName: 'sync', transport: 'stdio', command: 'old' } })
+  const before = ctx._files.get(PROFILE_PATCH(home))
+  const result = await call(ctx._route(), { op: 'mcpm-edit', args: { id: 'mcp-sync', serverName: 'sync', transport: 'stdio', command: 'new' } })
+  assert.equal(result.json.ok, false)
+  assert.match(result.json.error, /synchronous validation failure/)
+  assert.equal(ctx._files.get(PROFILE_PATCH(home)), before)
+})
+
+// Delay fs.writeText so concurrent requests would overlap their read-check-write
+// windows unless the host serializes the whole operation.
+function slowWrites(ctx, delayMs = 8) {
+  const original = ctx.fs.writeText.bind(ctx.fs)
+  ctx.fs.writeText = async (...args) => {
+    await new Promise((resolve) => setTimeout(resolve, delayMs))
+    return original(...args)
+  }
+}
+
+test('concurrent mcpm-add calls with the same serverName admit exactly one row', async () => {
+  const home = freshHome('dsh-mcp-')
+  const { ctx } = captureApply(home)
+  slowWrites(ctx)
+  const route = ctx._route()
+  const payload = { op: 'mcpm-add', args: { serverName: 'dup', transport: 'stdio', command: 'echo one' } }
+  const [a, b] = await Promise.all([call(route, payload), call(route, payload)])
+  const oks = [a.json, b.json].filter((r) => r.ok === true)
+  const failures = [a.json, b.json].filter((r) => r.ok === false)
+  assert.equal(oks.length, 1, 'exactly one add wins')
+  assert.equal(failures.length, 1)
+  assert.match(failures[0].error, /serverName "dup" already exists/)
+  const patch = ctx._files.get(PROFILE_PATCH(home))
+  assert.equal((patch.match(/serverName: dup\b/g) || []).length, 1, 'only one row written')
+  const listed = await call(route, { op: 'mcpm-list', args: {} })
+  const rows = listed.json.rows.filter((r) => r.serverName === 'dup')
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].id, 'mcp-dup')
+})
+
+test('concurrent mcpm-add calls with different names both land with distinct ids', async () => {
+  const home = freshHome('dsh-mcp-')
+  const { ctx } = captureApply(home)
+  slowWrites(ctx)
+  const route = ctx._route()
+  const [a, b] = await Promise.all([
+    call(route, { op: 'mcpm-add', args: { serverName: 'one', transport: 'stdio', command: 'echo one' } }),
+    call(route, { op: 'mcpm-add', args: { serverName: 'two', transport: 'stdio', command: 'echo two' } }),
+  ])
+  assert.equal(a.json.ok, true)
+  assert.equal(b.json.ok, true)
+  const listed = await call(route, { op: 'mcpm-list', args: {} })
+  assert.deepEqual(listed.json.rows.map((r) => [r.id, r.serverName]).sort(), [['mcp-one', 'one'], ['mcp-two', 'two']])
+})
+
+test('concurrent mcpm-edit calls racing for one serverName produce exactly one rename', async () => {
+  const home = freshHome('dsh-mcp-')
+  const { ctx } = captureApply(home)
+  const route = ctx._route()
+  await call(route, { op: 'mcpm-add', args: { serverName: 'alpha', transport: 'stdio', command: 'echo a' } })
+  await call(route, { op: 'mcpm-add', args: { serverName: 'beta', transport: 'stdio', command: 'echo b' } })
+  slowWrites(ctx)
+  const [a, b] = await Promise.all([
+    call(route, { op: 'mcpm-edit', args: { id: 'mcp-alpha', serverName: 'shared', transport: 'stdio', command: 'echo a' } }),
+    call(route, { op: 'mcpm-edit', args: { id: 'mcp-beta', serverName: 'shared', transport: 'stdio', command: 'echo b' } }),
+  ])
+  const oks = [a.json, b.json].filter((r) => r.ok === true)
+  const failures = [a.json, b.json].filter((r) => r.ok === false)
+  assert.equal(oks.length, 1, 'exactly one rename wins')
+  assert.equal(failures.length, 1)
+  assert.match(failures[0].error, /already used by mcp-(alpha|beta)/)
+  const listed = await call(route, { op: 'mcpm-list', args: {} })
+  const rows = listed.json.rows
+  assert.equal(rows.filter((r) => r.serverName === 'shared').length, 1)
+  assert.deepEqual(rows.map((r) => r.id).sort(), ['mcp-alpha', 'mcp-beta'], 'both rows survive')
+  const patch = ctx._files.get(PROFILE_PATCH(home))
+  assert.equal((patch.match(/serverName: shared\b/g) || []).length, 1)
+  assert.equal((patch.match(/command: echo a/g) || []).length, 1)
+  assert.equal((patch.match(/command: echo b/g) || []).length, 1)
+})
+
+test('mcpm-list reports a corrupt profile patch as ok:false, keeps readable rows, and the list tool throws', async () => {
+  const home = freshHome('dsh-mcp-')
+  const { ctx, captured } = captureApply(home)
+  ctx._files.set(HOME_PATCH(home), [
+    '- insert:',
+    '    - id: mcp-home',
+    '      name: "@deepseek-ai/dsh-mcp-client"',
+    '      config:',
+    '        serverName: home',
+    '        transport: stdio',
+    '        command: echo home',
+    '',
+  ].join('\n'))
+  const broken = 'not: [valid yaml\n'
+  ctx._files.set(PROFILE_PATCH(home), broken)
+  const result = await call(ctx._route(), { op: 'mcpm-list', args: {} })
+  assert.equal(result.json.ok, false)
+  assert.match(result.json.error, /^profile: /)
+  assert.match(result.json.warning, /^profile: /)
+  assert.equal(result.json.complete, false)
+  assert.ok(result.json.errors.some((e) => e.startsWith('profile: ')))
+  assert.ok(Array.isArray(result.json.rows))
+  assert.ok(result.json.rows.some((r) => r.id === 'mcp-home' && r.level === 'home'), 'rows from the readable layer are kept')
+  assert.equal(ctx._files.get(PROFILE_PATCH(home)), broken, 'corrupt file is never rewritten by a list')
+  const listTool = captured.get('mcp_manager_list')
+  assert.ok(listTool)
+  await assert.rejects(() => listTool.execute({}, {}), /^Error: profile: /)
+})
+
+test('mcpm-list surfaces tool-listing failures as an advisory warning without losing rows', async () => {
+  for (const registry of [
+    { register() {}, getAll: () => { throw new Error('getAll exploded') } },
+    { register() {}, schemas: () => { throw new Error('schemas exploded') } },
+  ]) {
+    const home = freshHome('dsh-mcp-')
+    const ctx = makeCtx(home, null, { tools: registry })
+    plugin.apply(ctx)
+    await call(ctx._route(), { op: 'mcpm-add', args: { serverName: 'advisory', transport: 'stdio', command: 'echo' } })
+    const result = await call(ctx._route(), { op: 'mcpm-list', args: {} })
+    assert.equal(result.json.ok, true)
+    assert.equal(result.json.complete, false, 'tool counts are unavailable, so the listing is not complete')
+    assert.equal(result.json.error, undefined)
+    assert.match(result.json.warning, /tool listing failed: (getAll|schemas) exploded/)
+    assert.ok(result.json.errors.some((e) => /tool listing failed/.test(e)))
+    const row = result.json.rows.find((r) => r.id === 'mcp-advisory')
+    assert.ok(row, 'rows still listed')
+    assert.equal(row.toolCount, 0)
+  }
+})
+
+test('mcp_manager_list model tool reports advisory tool-listing failures as notes', async () => {
+  const home = freshHome('dsh-mcp-')
+  const { ctx, captured } = captureApply(home, { tools: { getAll: () => { throw new Error('registry unavailable') } } })
+  await call(ctx._route(), { op: 'mcpm-add', args: { serverName: 'note1', transport: 'stdio', command: 'echo' } })
+  const out = await captured.get('mcp_manager_list').execute({}, {})
+  assert.match(out, /mcp-note1 \| note1 \|/)
+  assert.match(out, /Notes:\ntool listing failed: registry unavailable/)
+})
+
+test('mcp_manager_add declares and forwards the full 0.3.x option set', async () => {
+  const home = freshHome('dsh-mcp-')
+  const { ctx, captured } = captureApply(home)
+  const add = captured.get('mcp_manager_add')
+  assert.ok(add)
+  const expected = {
+    serverName: 'string', transport: 'string', url: 'string', command: 'string', args: 'string', headers: 'string',
+    env: 'string', cwd: 'string', toolCallTimeoutMs: 'number', startupTimeoutMs: 'number', closeTimeoutMs: 'number',
+    toolLoading: 'string', failOnStartupError: 'boolean', maxInstructionBytes: 'number', catalogDescriptionMaxLength: 'number',
+    reconnectEnabled: 'boolean', reconnectInitialDelayMs: 'number', reconnectMaxDelayMs: 'number', reconnectMaxAttempts: 'number',
+    enabled: 'boolean',
+  }
+  for (const [key, type] of Object.entries(expected)) {
+    assert.equal(add.parameters.properties[key]?.type, type, `parameter ${key}`)
+  }
+  assert.deepEqual(add.parameters.required.sort(), ['serverName', 'transport'])
+  const out = await add.execute({
+    serverName: 'full',
+    transport: 'stdio',
+    command: 'echo hi',
+    args: '--cwd "F:/my dir" --flag',
+    maxInstructionBytes: 4096,
+    catalogDescriptionMaxLength: 300,
+    reconnectEnabled: false,
+    reconnectInitialDelayMs: 1000,
+    reconnectMaxDelayMs: 20000,
+    reconnectMaxAttempts: 3,
+    enabled: false,
+  }, {})
+  assert.equal(out, 'OK: added mcp-full')
+  const patch = ctx._files.get(PROFILE_PATCH(home))
+  assert.match(patch, /maxInstructionBytes: 4096/)
+  assert.match(patch, /catalogDescriptionMaxLength: 300/)
+  assert.match(patch, /reconnect:/)
+  assert.match(patch, /enabled: false/)
+  assert.match(patch, /initialDelayMs: 1000/)
+  assert.match(patch, /maxDelayMs: 20000/)
+  assert.match(patch, /maxAttempts: 3/)
+  assert.match(patch, /disabled: true/)
+  const listed = await call(ctx._route(), { op: 'mcpm-list', args: {} })
+  const row = listed.json.rows.find((r) => r.id === 'mcp-full')
+  assert.equal(row.disabled, true)
+  assert.equal(row.maxInstructionBytes, 4096)
+  assert.equal(row.catalogDescriptionMaxLength, 300)
+  assert.deepEqual(row.args, ['--cwd', 'F:/my dir', '--flag'])
+  assert.deepEqual(row.reconnect, { enabled: false, initialDelayMs: 1000, maxDelayMs: 20000, maxAttempts: 3 })
+})
+
+test('mcp_manager_add keeps a new row enabled by default', async () => {
+  const home = freshHome('dsh-mcp-')
+  const { ctx, captured } = captureApply(home)
+  const out = await captured.get('mcp_manager_add').execute({ serverName: 'defaulted', transport: 'stdio', command: 'echo' }, {})
+  assert.equal(out, 'OK: added mcp-defaulted')
+  const patch = ctx._files.get(PROFILE_PATCH(home))
+  assert.doesNotMatch(patch, /disabled: true/)
+  assert.doesNotMatch(patch, /catalogDescriptionMaxLength/)
+  const listed = await call(ctx._route(), { op: 'mcpm-list', args: {} })
+  const row = listed.json.rows.find((r) => r.id === 'mcp-defaulted')
+  assert.equal(row.disabled, false)
+  assert.equal(row.catalogDescriptionMaxLength, null)
+})
+
+test('mcp_manager_set_enabled includes the warning text from the result', async () => {
+  const home = freshHome('dsh-mcp-')
+  const pluginManager = {
+    async listPlugins() { return [{ entryId: 'include:mcp-warn', patchId: 'mcp-warn', moduleName: MCP, enabled: true, fiberPhase: 'active' }] },
+    async setPluginEnabled() { return { changed: true, application: 'restart-required' } },
+  }
+  const { ctx, captured } = captureApply(home, { services: { pluginManager } })
+  await call(ctx._route(), { op: 'mcpm-add', args: { serverName: 'warn', transport: 'stdio', command: 'echo' } })
+  const out = await captured.get('mcp_manager_set_enabled').execute({ id: 'mcp-warn', enabled: false }, {})
+  assert.match(out, /^OK: mcp-warn now disabled/)
+  assert.match(out, /\(restart required for this change\)/)
+})
+
+test('catalogDescriptionMaxLength round-trips, validates, defaults to omitted and appears in export', async () => {
+  const home = freshHome('dsh-mcp-')
+  const { ctx } = captureApply(home)
+  const route = ctx._route()
+  let result = await call(route, { op: 'mcpm-add', args: { serverName: 'cat1', transport: 'stdio', command: 'echo', catalogDescriptionMaxLength: 256 } })
+  assert.equal(result.json.ok, true)
+  assert.match(ctx._files.get(PROFILE_PATCH(home)), /catalogDescriptionMaxLength: 256/)
+  let listed = await call(route, { op: 'mcpm-list', args: {} })
+  let row = listed.json.rows.find((r) => r.id === 'mcp-cat1')
+  assert.equal(row.catalogDescriptionMaxLength, 256)
+  let exported = await call(route, { op: 'mcpm-export', args: {} })
+  assert.equal(JSON.parse(exported.json.json).rows[0].catalogDescriptionMaxLength, 256)
+
+  // The official default (160) is written as an omission, never as a literal.
+  result = await call(route, { op: 'mcpm-edit', args: { id: 'mcp-cat1', serverName: 'cat1', transport: 'stdio', command: 'echo', catalogDescriptionMaxLength: 160 } })
+  assert.equal(result.json.ok, true)
+  assert.doesNotMatch(ctx._files.get(PROFILE_PATCH(home)), /catalogDescriptionMaxLength/)
+  listed = await call(route, { op: 'mcpm-list', args: {} })
+  row = listed.json.rows.find((r) => r.id === 'mcp-cat1')
+  assert.equal(row.catalogDescriptionMaxLength, null)
+  exported = await call(route, { op: 'mcpm-export', args: {} })
+  assert.equal(JSON.parse(exported.json.json).rows[0].catalogDescriptionMaxLength, undefined)
+
+  // A non-default value survives an unrelated edit that does not mention it.
+  await call(route, { op: 'mcpm-edit', args: { id: 'mcp-cat1', serverName: 'cat1', transport: 'stdio', command: 'echo', catalogDescriptionMaxLength: 400 } })
+  result = await call(route, { op: 'mcpm-edit', args: { id: 'mcp-cat1', serverName: 'cat1', transport: 'stdio', command: 'changed' } })
+  assert.equal(result.json.ok, true)
+  assert.match(ctx._files.get(PROFILE_PATCH(home)), /catalogDescriptionMaxLength: 400/)
+  assert.match(ctx._files.get(PROFILE_PATCH(home)), /command: changed/)
+
+  for (const bad of [3, 4.5, -1, 'abc']) {
+    result = await call(route, { op: 'mcpm-edit', args: { id: 'mcp-cat1', serverName: 'cat1', transport: 'stdio', command: 'echo', catalogDescriptionMaxLength: bad } })
+    assert.equal(result.json.ok, false, String(bad))
+    assert.match(result.json.error, /catalogDescriptionMaxLength must be an integer between 4 and 1000000/)
+  }
+  result = await call(route, { op: 'mcpm-add', args: { serverName: 'catbad', transport: 'stdio', command: 'echo', catalogDescriptionMaxLength: 2 } })
+  assert.equal(result.json.ok, false)
+  assert.match(result.json.error, /catalogDescriptionMaxLength/)
+  result = await call(route, { op: 'mcpm-add', args: { serverName: 'catdefault', transport: 'stdio', command: 'echo', catalogDescriptionMaxLength: 160 } })
+  assert.equal(result.json.ok, true)
+  assert.equal((ctx._files.get(PROFILE_PATCH(home)).match(/serverName: catdefault/g) || []).length, 1)
+  const patch = ctx._files.get(PROFILE_PATCH(home))
+  const catDefault = patch.slice(patch.indexOf('serverName: catdefault'))
+  assert.doesNotMatch(catDefault, /catalogDescriptionMaxLength/)
+})
+
+test('explicit empty or null values clear optional numeric overrides on edit (A2 client payload contract)', async () => {
+  const home = freshHome('dsh-mcp-')
+  const { ctx } = captureApply(home)
+  const route = ctx._route()
+  let result = await call(route, {
+    op: 'mcpm-add',
+    args: {
+      serverName: 'clearable', transport: 'stdio', command: 'echo',
+      toolCallTimeoutMs: 12000, startupTimeoutMs: 30000, closeTimeoutMs: 8000, maxInstructionBytes: 4096,
+      catalogDescriptionMaxLength: 300, toolLoading: 'on-demand',
+      reconnect: { enabled: false, initialDelayMs: 1000, maxDelayMs: 20000, maxAttempts: 3 },
+    },
+  })
+  assert.equal(result.json.ok, true)
+  assert.match(ctx._files.get(PROFILE_PATCH(home)), /toolCallTimeoutMs: 12000/)
+
+  // Keys absent: everything is retained.
+  result = await call(route, { op: 'mcpm-edit', args: { id: 'mcp-clearable', serverName: 'clearable', transport: 'stdio', command: 'keep' } })
+  assert.equal(result.json.ok, true)
+  let patch = ctx._files.get(PROFILE_PATCH(home))
+  for (const key of ['toolCallTimeoutMs: 12000', 'startupTimeoutMs: 30000', 'closeTimeoutMs: 8000', 'maxInstructionBytes: 4096', 'catalogDescriptionMaxLength: 300', 'toolLoading: on-demand', 'maxAttempts: 3']) {
+    assert.ok(patch.includes(key), 'retained: ' + key)
+  }
+
+  // Explicit '' / null clears to default; reconnect.enabled: true drops the override.
+  result = await call(route, {
+    op: 'mcpm-edit',
+    args: {
+      id: 'mcp-clearable', serverName: 'clearable', transport: 'stdio', command: 'echo',
+      toolCallTimeoutMs: '', startupTimeoutMs: null, closeTimeoutMs: '', maxInstructionBytes: '', catalogDescriptionMaxLength: null,
+      toolLoading: 'eager', reconnect: { enabled: true, initialDelayMs: '', maxDelayMs: null, maxAttempts: '' },
+    },
+  })
+  assert.equal(result.json.ok, true)
+  patch = ctx._files.get(PROFILE_PATCH(home))
+  for (const key of ['toolCallTimeoutMs', 'startupTimeoutMs', 'closeTimeoutMs', 'maxInstructionBytes', 'catalogDescriptionMaxLength', 'toolLoading', 'reconnect']) {
+    assert.equal(patch.includes(key), false, 'cleared: ' + key)
+  }
+  const listed = await call(route, { op: 'mcpm-list', args: {} })
+  const row = listed.json.rows.find((r) => r.id === 'mcp-clearable')
+  assert.equal(row.toolCallTimeoutMs, null)
+  assert.equal(row.startupTimeoutMs, null)
+  assert.equal(row.closeTimeoutMs, null)
+  assert.equal(row.maxInstructionBytes, null)
+  assert.equal(row.catalogDescriptionMaxLength, null)
+  assert.equal(row.toolLoading, 'eager')
+  assert.equal(row.reconnect, null)
+})
+
+test('mcpm-export reports savedTo only after a successful save and keeps json when saving fails', async () => {
+  const home = freshHome('dsh-mcp-')
+  const { ctx } = captureApply(home)
+  await call(ctx._route(), { op: 'mcpm-add', args: { serverName: 'expok', transport: 'stdio', command: 'echo' } })
+
+  let result = await call(ctx._route(), { op: 'mcpm-export', args: {} })
+  assert.equal(result.json.ok, true)
+  const target = join(home, 'mcp-manager-export.json')
+  assert.equal(result.json.savedTo, target)
+  assert.equal(result.json.warning, undefined)
+  assert.equal(ctx._files.get(target), result.json.json)
+  assert.equal(JSON.parse(ctx._files.get(target)).rows[0].serverName, 'expok')
+
+  const good = ctx.fs.writeText
+  ctx.fs.writeText = async (path, content, ...rest) => {
+    if (String(path) === target) throw new Error('disk full')
+    return good(path, content, ...rest)
+  }
+  try {
+    const before = ctx._files.get(target)
+    result = await call(ctx._route(), { op: 'mcpm-export', args: { marker: 2 } })
+    assert.equal(result.json.ok, true, 'export body is still returned')
+    assert.equal(result.json.savedTo, null, 'no stale path after a failed write')
+    assert.match(result.json.warning, /export was returned but could not be saved: disk full/)
+    assert.equal(JSON.parse(result.json.json).rows[0].serverName, 'expok')
+    assert.equal(ctx._files.get(target), before, 'existing file is not replaced')
+  } finally {
+    ctx.fs.writeText = good
+  }
+})
+
+test('mcpm-export still includes expandTemplates and oauth (D1 decision)', async () => {
+  const home = freshHome('dsh-mcp-')
+  const files = new Map()
+  const ctx = makeCtx(home, files)
+  plugin.apply(ctx)
+  ctx._files.set(PROFILE_PATCH(home), [
+    '- insert:',
+    '    - id: mcp-auth',
+    '      name: "@deepseek-ai/dsh-mcp-client"',
+    '      config:',
+    '        serverName: auth',
+    '        transport: streamable-http',
+    '        url: https://mcp.example.com/mcp',
+    '        headers:',
+    '          Authorization: "Bearer ${credential:MCP_TOKEN}"',
+    '        expandTemplates: true',
+    '        oauth:',
+    '          clientId: my-client',
+    '',
+  ].join('\n'))
+  const result = await call(ctx._route(), { op: 'mcpm-export', args: {} })
+  assert.equal(result.json.ok, true)
+  const row = JSON.parse(result.json.json).rows.find((r) => r.id === 'mcp-auth')
+  assert.ok(row)
+  assert.equal(row.expandTemplates, true)
+  assert.deepEqual(row.oauth, { clientId: 'my-client' })
+  assert.match(JSON.stringify(row), /\$\{credential:MCP_TOKEN\}/)
+})
+
+// Drive the real route handler with caller-supplied raw body chunks.
+async function callRawChunks(route, chunks, headers = {}) {
+  const on = new Map()
+  const req = {
+    method: 'POST',
+    headers: { 'x-dsh-plugin': 'dsh-mcp-manager', ...headers },
+    on(event, cb) { on.set(event, cb) },
+  }
+  const res = {
+    status: 200,
+    bodyText: '',
+    writeHead(code) { this.status = code },
+    end(value) { this.bodyText = value || '' },
+  }
+  const pending = route.handler(req, res)
+  for (const chunk of chunks) {
+    if (on.get('error') && chunk instanceof Error) { on.get('error')(chunk); continue }
+    on.get('data')?.(chunk)
+  }
+  if (!chunks.some((chunk) => chunk instanceof Error)) on.get('end')?.()
+  await pending
+  return { status: res.status, json: res.bodyText ? JSON.parse(res.bodyText) : null }
+}
+
+test('request body decoding preserves multibyte UTF-8 split across Buffer chunks', async () => {
+  const home = freshHome('dsh-mcp-')
+  const { ctx } = captureApply(home)
+  const route = ctx._route()
+  const cwd = 'F:/项目/工作 目录/中文🚀'
+  const body = JSON.stringify({ op: 'mcpm-add', args: { serverName: 'utf8chunks', transport: 'stdio', command: 'echo 你好', cwd } })
+  const bytes = Buffer.from(body, 'utf8')
+  const marker = Buffer.from('项目', 'utf8')
+  const at = bytes.indexOf(marker)
+  assert.ok(at > 0)
+  // Split inside a 3-byte character and again inside the 4-byte emoji.
+  const emoji = bytes.indexOf(Buffer.from('🚀', 'utf8'))
+  assert.ok(emoji > 0)
+  const cuts = [0, at + 1, at + 2, at + 5, emoji + 1, emoji + 2, emoji + 3, bytes.length]
+  const chunks = []
+  for (let i = 0; i + 1 < cuts.length; i++) chunks.push(bytes.subarray(cuts[i], cuts[i + 1]))
+  // Naive per-chunk String(chunk) decoding would corrupt these boundaries.
+  const result = await callRawChunks(route, chunks)
+  assert.equal(result.json.ok, true)
+  const listed = await call(route, { op: 'mcpm-list', args: {} })
+  const row = listed.json.rows.find((r) => r.id === 'mcp-utf8chunks')
+  assert.equal(row.cwd, cwd)
+  assert.equal(row.command, 'echo 你好')
+})
+
+test('request body byte cap still applies across many small Buffer chunks (and string chunks still work)', async () => {
+  const home = freshHome('dsh-mcp-')
+  const { ctx } = captureApply(home)
+  const route = ctx._route()
+  const prefix = '{"op":"mcpm-import","args":{"json":"'
+  const suffix = '"}}'
+  const chunk = Buffer.from('中'.repeat(100 * 1024) + '') // 300 KB of UTF-8 per chunk
+  assert.equal(chunk.length, 300 * 1024)
+  // prefix counts too, but 4 chunks already exceed 1 MiB.
+  const result = await callRawChunks(route, [Buffer.from(prefix, 'utf8'), chunk, chunk, chunk, chunk, Buffer.from(suffix, 'utf8')])
+  assert.equal(result.json.ok, false)
+  assert.match(result.json.error, /请求体过大/)
+
+  // Plain string chunks (legacy fake request) decode as UTF-8 too.
+  const text = JSON.stringify({ op: 'mcpm-add', args: { serverName: 'stringchunk', transport: 'stdio', command: 'echo', cwd: 'F:/中文 路径' } })
+  const half = Math.floor(text.length / 2)
+  const ok = await callRawChunks(route, [text.slice(0, half), text.slice(half)])
+  assert.equal(ok.json.ok, true)
+  const listed = await call(route, { op: 'mcpm-list', args: {} })
+  assert.equal(listed.json.rows.find((r) => r.id === 'mcp-stringchunk').cwd, 'F:/中文 路径')
+})
+
+test('single-line args: quote grouping keeps spaces and commas inside one argument', async () => {
+  const home = freshHome('dsh-mcp-')
+  const { ctx } = captureApply(home)
+  const route = ctx._route()
+  let result = await call(route, {
+    op: 'mcpm-add',
+    args: { serverName: 'quoted1', transport: 'stdio', command: 'tool', args: '--cwd "F:/my dir" --workspace \'F:/other dir\' --flag --x="a,b c"' },
+  })
+  assert.equal(result.json.ok, true)
+  let listed = await call(route, { op: 'mcpm-list', args: {} })
+  assert.deepEqual(listed.json.rows.find((r) => r.id === 'mcp-quoted1').args,
+    ['--cwd', 'F:/my dir', '--workspace', 'F:/other dir', '--flag', '--x=a,b c'])
+
+  // Adjacent quoted and unquoted pieces concatenate into one token.
+  result = await call(route, {
+    op: 'mcpm-add',
+    args: { serverName: 'quoted2', transport: 'stdio', command: 'tool', args: 'pre"mid dle"post,a"b,c"d "--lead" \'single\' "" tail"x y"' },
+  })
+  assert.equal(result.json.ok, true)
+  listed = await call(route, { op: 'mcpm-list', args: {} })
+  assert.deepEqual(listed.json.rows.find((r) => r.id === 'mcp-quoted2').args,
+    ['premid dlepost', 'ab,cd', '--lead', 'single', '', 'tailx y'])
+})
+
+test('single-line args: legacy separators and Windows paths still behave, quotes support escapes', async () => {
+  const home = freshHome('dsh-mcp-')
+  const { ctx } = captureApply(home)
+  const route = ctx._route()
+  let result = await call(route, {
+    op: 'mcpm-add',
+    args: { serverName: 'legacy', transport: 'stdio', command: 'tool', args: 'a b,c   d,\te\t' },
+  })
+  assert.equal(result.json.ok, true)
+  let listed = await call(route, { op: 'mcpm-list', args: {} })
+  assert.deepEqual(listed.json.rows.find((r) => r.id === 'mcp-legacy').args, ['a', 'b', 'c', 'd', 'e'])
+
+  // Raw value: --msg "say \"hi\"" 'it\'s' "F:\my dir" "C:\\tools" plain\path "unterminated arg
+  const raw = '--msg "say \\"hi\\"" \'it\\\'s\' "F:\\my dir" "C:\\\\tools" plain\\path "unterminated arg'
+  assert.equal(raw, '--msg "say \\"hi\\"" \'it\\\'s\' "F:\\my dir" "C:\\\\tools" plain\\path "unterminated arg')
+  result = await call(route, { op: 'mcpm-add', args: { serverName: 'escapes', transport: 'stdio', command: 'tool', args: raw } })
+  assert.equal(result.json.ok, true)
+  listed = await call(route, { op: 'mcpm-list', args: {} })
+  assert.deepEqual(listed.json.rows.find((r) => r.id === 'mcp-escapes').args,
+    ['--msg', 'say "hi"', "it's", 'F:\\my dir', 'C:\\tools', 'plain\\path', 'unterminated arg'])
+})
+
+test('multi-line args stay one argument per line, verbatim except trim and one trailing comma', async () => {
+  const home = freshHome('dsh-mcp-')
+  const { ctx } = captureApply(home)
+  let result = await call(ctx._route(), {
+    op: 'mcpm-add',
+    args: { serverName: 'lines', transport: 'stdio', command: 'tool', args: '  --cwd "F:/my dir" ,\r\nF:/plain path/with spaces,\r\n\r\n--flag,\r\n' },
+  })
+  assert.equal(result.json.ok, true)
+  const listed = await call(ctx._route(), { op: 'mcpm-list', args: {} })
+  assert.deepEqual(listed.json.rows.find((r) => r.id === 'mcp-lines').args,
+    ['--cwd "F:/my dir"', 'F:/plain path/with spaces', '--flag'])
+})
+
+// Fake pluginManager whose enabled state / fiber phase is driven by setPluginEnabled.
+function restartHarness(initial, onToggle) {
+  const state = { ...initial }
+  const calls = []
+  const manager = {
+    async listPlugins() {
+      return [{ entryId: 'include:mcp-rst', patchId: 'mcp-rst', moduleName: MCP, enabled: state.enabled, fiberPhase: state.phase }]
+    },
+    async setPluginEnabled(id, enabled) {
+      calls.push([id, enabled])
+      return onToggle(state, enabled)
+    },
+  }
+  return { manager, calls, state }
+}
+
+test('mcpm-restart warns instead of claiming success while the fiber is still loading', async () => {
+  const home = freshHome('dsh-mcp-')
+  const { manager, calls, state } = restartHarness({ enabled: true, phase: 'active' }, (s, enabled) => {
+    s.enabled = enabled
+    s.phase = enabled ? 'loading' : 'unloading'
+    return { changed: true, application: 'applied' }
+  })
+  const { ctx } = captureApply(home, { services: { pluginManager: manager } })
+  let ticks = 0
+  ctx.timeout = async () => { ticks++ }
+  await call(ctx._route(), { op: 'mcpm-add', args: { serverName: 'rst', transport: 'stdio', command: 'echo' } })
+  const started = Date.now()
+  const result = await call(ctx._route(), { op: 'mcpm-restart', args: { id: 'mcp-rst' } })
+  const elapsed = Date.now() - started
+  assert.equal(result.json.ok, true)
+  assert.equal(result.json.warning, 'loader did not report the service as active within 5 seconds')
+  assert.deepEqual(calls, [['include:mcp-rst', false], ['include:mcp-rst', true]])
+  assert.equal(state.enabled, true)
+  assert.equal(state.phase, 'loading')
+  assert.ok(ticks > 0 && ticks <= 21, `waited on the injected timer (${ticks} ticks)`)
+  assert.ok(elapsed < 2000, `timeout is simulated without wall-clock sleep (${elapsed} ms)`)
+})
+
+test('mcpm-restart succeeds once the enabled row reports fiberPhase active', async () => {
+  const home = freshHome('dsh-mcp-')
+  const { manager, calls } = restartHarness({ enabled: true, phase: 'active' }, (s, enabled) => {
+    s.enabled = enabled
+    s.phase = enabled ? 'active' : 'unloading'
+    return { changed: true, application: 'applied' }
+  })
+  const { ctx, captured } = captureApply(home, { services: { pluginManager: manager } })
+  let ticks = 0
+  ctx.timeout = async () => { ticks++ }
+  await call(ctx._route(), { op: 'mcpm-add', args: { serverName: 'rst', transport: 'stdio', command: 'echo' } })
+  const result = await call(ctx._route(), { op: 'mcpm-restart', args: { id: 'mcp-rst' } })
+  assert.equal(result.json.ok, true)
+  assert.equal(result.json.warning, undefined)
+  assert.deepEqual(calls, [['include:mcp-rst', false], ['include:mcp-rst', true]])
+  assert.equal(ticks, 0, 'no waiting needed when both transitions settle immediately')
+  const text = await captured.get('mcp_manager_restart').execute({ id: 'mcp-rst' }, {})
+  assert.equal(text, 'OK: mcp-rst restarted')
+})
+
+test('mcpm-restart returns the restart-required warning immediately without waiting', async () => {
+  const home = freshHome('dsh-mcp-')
+  const { manager, calls, state } = restartHarness({ enabled: true, phase: 'active' }, (s, enabled) => {
+    s.enabled = enabled
+    s.phase = enabled ? 'loading' : 'unloading'
+    return { changed: true, application: enabled ? 'restart-required' : 'applied' }
+  })
+  const { ctx } = captureApply(home, { services: { pluginManager: manager } })
+  let ticks = 0
+  ctx.timeout = async () => { ticks++ }
+  await call(ctx._route(), { op: 'mcpm-add', args: { serverName: 'rst', transport: 'stdio', command: 'echo' } })
+  const result = await call(ctx._route(), { op: 'mcpm-restart', args: { id: 'mcp-rst' } })
+  assert.equal(result.json.ok, true)
+  assert.equal(result.json.warning, 'restart required for this change')
+  assert.deepEqual(calls, [['include:mcp-rst', false], ['include:mcp-rst', true]])
+  assert.equal(state.phase, 'loading')
+  assert.equal(ticks, 0, 'restart-required never enters the active wait')
+})
+
+test('mcpm-restart still enables a disabled row and waits for it to become active (D2)', async () => {
+  const home = freshHome('dsh-mcp-')
+  const { manager, calls } = restartHarness({ enabled: false, phase: null }, (s, enabled) => {
+    s.enabled = enabled
+    s.phase = enabled ? 'active' : null
+    return { changed: true, application: 'applied' }
+  })
+  const { ctx } = captureApply(home, { services: { pluginManager: manager } })
+  await call(ctx._route(), { op: 'mcpm-add', args: { serverName: 'rst', transport: 'stdio', command: 'echo' } })
+  const result = await call(ctx._route(), { op: 'mcpm-restart', args: { id: 'mcp-rst' } })
+  assert.equal(result.json.ok, true)
+  assert.equal(result.json.warning, undefined)
+  assert.deepEqual(calls, [['include:mcp-rst', true]], 'a disabled row is only enabled, never toggled off first')
 })

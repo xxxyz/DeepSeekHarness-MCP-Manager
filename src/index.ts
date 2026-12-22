@@ -1,4 +1,4 @@
-// dsh-mcp-manager — host half for DeepSeek Harness 0.2.x.
+// dsh-mcp-manager — host half for DeepSeek Harness 0.2.x–0.3.x.
 //
 // Modern Cordis plugin shape (DSH 0.2 plugin documentation):
 //   * named exports: `name`, `inject`, `Config`, `apply` — no object-form plugin
@@ -468,12 +468,62 @@ function asStringArray(value: unknown): string[] {
   if (Array.isArray(value)) return value.map((v) => String(v))
   const text = typeof value === 'string' ? value : value == null ? '' : String(value)
   if (!text.trim()) return []
-  // Newlines are the unambiguous separator (paths may contain spaces); a
-  // single-line value keeps the historical space/comma-separated convenience.
-  const lines = /\r?\n/.test(text)
-    ? text.split(/\r?\n/).map((s) => s.trim().replace(/,$/, '')).filter(Boolean)
-    : text.split(/[\s,]+/).filter(Boolean)
-  return lines
+  // Multi-line input is one argument per line (trimmed, with one optional
+  // trailing comma stripped) so paths may contain spaces. Every non-empty line
+  // is kept verbatim otherwise (quotes are not interpreted, so it is lossless).
+  if (/\r?\n/.test(text)) {
+    return text.split(/\r?\n/).map((s) => s.trim().replace(/,$/, '').trim()).filter(Boolean)
+  }
+  // Single-line input keeps the historical space/comma separation, but adds
+  // quote grouping for values that contain spaces or commas. `'...'` and
+  // `"..."` group a token (quotes may also start mid-token, e.g.
+  // `--cwd="F:/my dir"`). Inside quotes, backslash escapes the matching quote
+  // or another backslash; any other backslash is kept literally so Windows
+  // paths such as "F:\my dir" survive. Outside quotes a backslash is literal.
+  // An unterminated quote simply runs to the end of the line. An explicitly
+  // quoted empty string (`""`) is kept as one empty argument.
+  const out: string[] = []
+  let current = ''
+  let inToken = false
+  let quote: '"' | "'" | null = null
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (quote) {
+      if (ch === '\\' && i + 1 < text.length) {
+        const next = text[i + 1]
+        if (next === quote || next === '\\') {
+          current += next
+          i++
+          continue
+        }
+        current += ch
+        continue
+      }
+      if (ch === quote) {
+        quote = null
+        continue
+      }
+      current += ch
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      inToken = true
+      continue
+    }
+    if (/\s/.test(ch) || ch === ',') {
+      if (inToken) {
+        out.push(current)
+        current = ''
+        inToken = false
+      }
+      continue
+    }
+    current += ch
+    inToken = true
+  }
+  if (inToken) out.push(current)
+  return out
 }
 
 function asStringMap(value: unknown): Record<string, string> {
@@ -527,7 +577,7 @@ function normalizeMcpConfig(input: Record<string, any>, current: Record<string, 
   for (const key of [
     'serverName', 'transport', 'command', 'args', 'env', 'cwd', 'url', 'headers',
     'toolCallTimeoutMs', 'startupTimeoutMs', 'closeTimeoutMs', 'failOnStartupError',
-    'maxInstructionBytes', 'toolLoading', 'reconnect',
+    'maxInstructionBytes', 'catalogDescriptionMaxLength', 'toolLoading', 'reconnect',
   ]) {
     delete config[key]
   }
@@ -573,6 +623,12 @@ function normalizeMcpConfig(input: Record<string, any>, current: Record<string, 
   if (failOnStartupError === true) config.failOnStartupError = true
   const maxInstructionBytes = optionalNumber(input, current, 'maxInstructionBytes', 1, 4 * 1024 * 1024)
   if (maxInstructionBytes !== undefined && maxInstructionBytes !== 32_768) config.maxInstructionBytes = maxInstructionBytes
+  // DSH 0.3.x catalogDescriptionMaxLength: mcp-client default is 160 and a
+  // value below 4 cannot describe anything meaningfully.
+  const catalogDescriptionMaxLength = optionalNumber(input, current, 'catalogDescriptionMaxLength', 4, 1_000_000)
+  if (catalogDescriptionMaxLength !== undefined && catalogDescriptionMaxLength !== 160) {
+    config.catalogDescriptionMaxLength = catalogDescriptionMaxLength
+  }
 
   const currentReconnect = current.reconnect && typeof current.reconnect === 'object' ? current.reconnect : {}
   const inputReconnect = input.reconnect && typeof input.reconnect === 'object' ? input.reconnect : {}
@@ -758,21 +814,37 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
   let skills: SkillService | null = null
   let agents: AgentsService | null = null
   let skillStateLoaded = false
+  // Non-null when the persisted disabled-skill state could not be trusted
+  // (unreadable, malformed JSON or the wrong shape). While set, the file is
+  // never overwritten and toggles are refused, so disabled skills cannot be
+  // silently resurrected and the original bytes stay available for recovery.
+  let skillStateError: string | null = null
   let userSkillCache: { at: number; rows: SkillDefinition[] } | null = null
 
   async function skillStatePath(): Promise<string> {
     return join((await paths()).profileDir, 'dsh-skill-manager.json')
   }
 
-  async function readDisabledNames(): Promise<string[]> {
+  async function readSkillState(): Promise<{ names: string[]; error?: string }> {
+    let raw: string
     try {
-      const raw = await fs.readText(await fs.resolve(await skillStatePath()))
-      const data = JSON.parse(raw)
-      return Array.isArray(data.disabledSkills)
-        ? data.disabledSkills.filter((n: unknown): n is string => typeof n === 'string' && SKILL_NAME_RE.test(n))
-        : []
-    } catch {
-      return []
+      raw = await fs.readText(await fs.resolve(await skillStatePath()))
+    } catch (e) {
+      const code = String((e as { code?: string } | null)?.code || '')
+      if (code === 'FS_NOT_FOUND' || code === 'ENOENT') return { names: [] }
+      return { names: [], error: `skill state file could not be read: ${message(e)}` }
+    }
+    let data: any
+    try {
+      data = JSON.parse(raw)
+    } catch (e) {
+      return { names: [], error: `skill state file is not valid JSON: ${message(e)}` }
+    }
+    if (!data || typeof data !== 'object' || Array.isArray(data) || !Array.isArray(data.disabledSkills)) {
+      return { names: [], error: 'skill state file has an unexpected shape (expected { disabledSkills: string[] })' }
+    }
+    return {
+      names: data.disabledSkills.filter((n: unknown): n is string => typeof n === 'string' && SKILL_NAME_RE.test(n)),
     }
   }
 
@@ -960,8 +1032,13 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
 
   async function ensureRestored(force = false): Promise<void> {
     if (!skillStateLoaded || force) {
-      const names = await readDisabledNames()
-      disabledNames = new Set(names)
+      const state = await readSkillState()
+      skillStateError = state.error ?? null
+      // Unreadable state: keep the file untouched and do not guess which
+      // skills were disabled. A later list surfaces the error and toggles are
+      // refused until the file is repaired.
+      if (state.error) return
+      disabledNames = new Set(state.names)
       skillStateLoaded = true
     }
     let changed = false
@@ -1077,8 +1154,23 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
     agentViews.clear()
   })
 
+  function incompleteNote(scope: 'global' | 'agent', snap: unknown): string {
+    let detail = ''
+    try {
+      const errors = (snap as { errors?: unknown } | null)?.errors
+      if (Array.isArray(errors) && errors.length > 0) detail = ': ' + errors.map(message).join('; ')
+      else if (errors !== undefined) detail = ': ' + message(errors)
+    } catch {
+      /* diagnostic only */
+    }
+    return `${scope} skill snapshot is incomplete${detail}`
+  }
+
   async function skillList() {
     await ensureRestored(true)
+    const errors: string[] = []
+    if (skillStateError) errors.push(skillStateError)
+    let complete = !skillStateError
     const byName = new Map<string, SkillSummary>()
     const merge = (row: SkillSummary) => {
       const existing = byName.get(row.name)
@@ -1092,19 +1184,34 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
       try {
         const snap = await skills.snapshot({})
         for (const row of snap.skills) merge(row)
-      } catch {
-        /* ignore */
+        if (snap.complete === false) {
+          complete = false
+          errors.push(incompleteNote('global', snap))
+        }
+      } catch (e) {
+        complete = false
+        errors.push(`global skill snapshot failed: ${message(e)}`)
       }
     }
     for (const view of agentSkillViews()) {
       try {
         const snap = await view.service.snapshot(view.scope ? { scope: view.scope } : {})
         for (const row of snap.skills) merge(row)
-      } catch {
-        /* ignore one scope */
+        if (snap.complete === false) {
+          complete = false
+          errors.push(incompleteNote('agent', snap))
+        }
+      } catch (e) {
+        complete = false
+        errors.push(`agent skill snapshot failed: ${message(e)}`)
       }
     }
-    for (const row of await scanUserSkills(true)) merge(row)
+    try {
+      for (const row of await scanUserSkills(true)) merge(row)
+    } catch (e) {
+      complete = false
+      errors.push(`user skill scan failed: ${message(e)}`)
+    }
 
     const rows = [...byName.values()]
       .map((row) => {
@@ -1123,7 +1230,29 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
         }
       })
       .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
-    return { ok: true, skills: rows, complete: true, agents: agents?.list().length || 0 }
+    if (skillStateError) {
+      return {
+        ok: false,
+        error: skillStateError,
+        warning: skillStateError,
+        stateError: skillStateError,
+        skills: rows,
+        complete: false,
+        errors,
+        agents: agents?.list().length || 0,
+      }
+    }
+    if (errors.length > 0) {
+      return {
+        ok: true,
+        warning: errors.join('; '),
+        skills: rows,
+        complete,
+        errors,
+        agents: agents?.list().length || 0,
+      }
+    }
+    return { ok: true, skills: rows, complete, agents: agents?.list().length || 0 }
   }
 
   async function skillToggle(args: { name?: string; enabled?: boolean }) {
@@ -1131,9 +1260,12 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
     if (!name) return { ok: false, error: 'skill name is required' }
     if (typeof args.enabled !== 'boolean') return { ok: false, error: 'enabled must be a boolean' }
     if (!SKILL_NAME_RE.test(name)) return { ok: false, error: 'skill name must be kebab-case' }
-    await ensureRestored(true)
     const enabled = args.enabled
     return withWriteLock(async () => {
+      await ensureRestored(true)
+      if (skillStateError) {
+        return { ok: false, error: `cannot update disabled skills: ${skillStateError}` }
+      }
       if (enabled) {
         overrideSkills.delete(name)
         disabledNames.delete(name)
@@ -1235,14 +1367,17 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
     const p = await paths()
     const collected = await collectRows()
     const live = await listLive()
+    const errors: string[] = [...collected.errors]
     const toolCounts: Record<string, number> = {}
     try {
       for (const schema of listToolSchemas()) {
         const m = String(schema?.name || '').match(/^mcp__([A-Za-z0-9_-]+)__/)
         if (m) toolCounts[m[1]] = (toolCounts[m[1]] || 0) + 1
       }
-    } catch {
-      /* ignore */
+    } catch (e) {
+      // Tool counts are advisory; a registry failure must not hide the rows or
+      // the on-disk state, but it is reported so the UI/model can show it.
+      errors.push(`tool listing failed: ${message(e)}`)
     }
 
     const rows: ManagedRow[] = collected.rows.map((row) => {
@@ -1291,8 +1426,17 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
       })
     }
 
+    const listFailed = collected.errors.length > 0
     return {
-      ok: true,
+      // A patch layer that failed to parse is fatal for the list call (the
+      // model tool throws, the UI shows the error banner), but rows from the
+      // readable layer are still returned. Advisory failures (tool listing)
+      // keep ok:true and are reported through warning/errors with complete:false.
+      ...(listFailed
+        ? { ok: false, error: errors.join('; '), warning: errors.join('; '), complete: false }
+        : errors.length > 0
+          ? { ok: true, warning: errors.join('; '), complete: false }
+          : { ok: true, complete: true }),
       rows: rows.map((row) => ({
         id: row.id,
         serverName: row.serverName,
@@ -1309,6 +1453,7 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
         toolLoading: row.config.toolLoading || 'eager',
         failOnStartupError: row.config.failOnStartupError === true,
         maxInstructionBytes: row.config.maxInstructionBytes || null,
+        catalogDescriptionMaxLength: row.config.catalogDescriptionMaxLength || null,
         reconnect: row.config.reconnect || null,
         ...(row.config.expandTemplates !== undefined ? { expandTemplates: row.config.expandTemplates } : {}),
         ...(row.config.oauth !== undefined ? { oauth: row.config.oauth } : {}),
@@ -1326,7 +1471,7 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
         profileDir: p.profileDir,
         profileName: p.profileName,
       },
-      errors: collected.errors,
+      errors,
     }
   }
 
@@ -1340,21 +1485,24 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
   }
 
   async function mcpmAdd(args: Record<string, any>) {
-    const collected = await collectRows()
-    if (args.level === 'global' || args.level === 'home') {
-      return { ok: false, error: 'the home patch is read-only in this manager; MCP servers are added to the current profile' }
-    }
-    let config: Record<string, any>
-    try {
-      config = normalizeMcpConfig(args)
-    } catch (e) {
-      return { ok: false, error: message(e) }
-    }
-    const serverName = String(config.serverName)
-    const duplicate = collected.rows.find((r) => r.serverName === serverName)
-    if (duplicate) return { ok: false, error: `serverName "${serverName}" already exists` }
-    const id = await nextId(serverName, collected.rows)
     return withWriteLock(async () => {
+      // Read-modify-write is one critical section: concurrent adds must see
+      // each other's rows, otherwise both pass the duplicate check and one
+      // write silently overwrites the other.
+      if (args.level === 'global' || args.level === 'home') {
+        return { ok: false, error: 'the home patch is read-only in this manager; MCP servers are added to the current profile' }
+      }
+      let config: Record<string, any>
+      try {
+        config = normalizeMcpConfig(args)
+      } catch (e) {
+        return { ok: false, error: message(e) }
+      }
+      const collected = await collectRows()
+      const serverName = String(config.serverName)
+      const duplicate = collected.rows.find((r) => r.serverName === serverName)
+      if (duplicate) return { ok: false, error: `serverName "${serverName}" already exists` }
+      const id = await nextId(serverName, collected.rows)
       const abs = await profilePatch()
       const before = await readPatch(abs)
       const doc = loadDoc(before)
@@ -1371,47 +1519,50 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
     if (args.level === 'global' || args.level === 'home') {
       return { ok: false, error: 'the home patch is read-only in this manager' }
     }
-    const collected = await collectRows()
-    const current = collected.rows.find((r) => r.id === id)
-    if (!current) return { ok: false, error: `row not found: ${id}` }
-    if (current.level !== 'profile' || current.readOnly) {
-      return { ok: false, error: current.readOnlyReason === 'overridden-by-home' ? 'this row is overridden by the home patch and cannot be edited here' : 'this server comes from another layer and cannot be edited here' }
-    }
-    let nextConfig: Record<string, any>
-    try {
-      nextConfig = normalizeMcpConfig(args, current.config)
-    } catch (e) {
-      return { ok: false, error: message(e) }
-    }
-    const serverName = String(nextConfig.serverName)
-    const duplicate = collected.rows.find((r) => r.id !== id && r.serverName === serverName)
-    if (duplicate) return { ok: false, error: `serverName "${serverName}" is already used by ${duplicate.id}` }
-
-    // Prefer the official config editor when the profile row is live.
-    const editor = optional<ConfigEditorService>('configEditor')
-    if (editor?.entries) {
+    return withWriteLock(async () => {
+      const collected = await collectRows()
+      const current = collected.rows.find((r) => r.id === id)
+      if (!current) return { ok: false, error: `row not found: ${id}` }
+      if (current.level !== 'profile' || current.readOnly) {
+        return { ok: false, error: current.readOnlyReason === 'overridden-by-home' ? 'this row is overridden by the home patch and cannot be edited here' : 'this server comes from another layer and cannot be edited here' }
+      }
+      let nextConfig: Record<string, any>
       try {
-        const entry = editor.entries().find((e) => String(e.options?.id) === id)
-        if (entry && entry.fiber) {
+        nextConfig = normalizeMcpConfig(args, current.config)
+      } catch (e) {
+        return { ok: false, error: message(e) }
+      }
+      const serverName = String(nextConfig.serverName)
+      const duplicate = collected.rows.find((r) => r.id !== id && r.serverName === serverName)
+      if (duplicate) return { ok: false, error: `serverName "${serverName}" is already used by ${duplicate.id}` }
+
+      // Prefer the official config editor whenever it knows this row, whether
+      // or not the row is live: on 0.3.x a disabled/failed row has no fiber,
+      // and editRow() is exactly the API that accepts it. edit() (0.2.x) is
+      // only usable for a live row; without a fiber we write the YAML directly.
+      const editor = optional<ConfigEditorService>('configEditor')
+      if (editor?.entries) {
+        // Only a unique match is unambiguous; duplicate rows for one id fall
+        // back to the YAML document rather than guessing which one to edit.
+        const matches = editor.entries().filter((e) => String(e?.options?.id) === id)
+        const entry = matches.length === 1 ? matches[0] : undefined
+        const hasEditRow = typeof editor.editRow === 'function'
+        if (entry && (hasEditRow || entry.fiber)) {
           // 0.3.0+: editRow() also accepts rows that are disabled, failed or
           // still waiting for a service; edit() keeps the strict live schema check.
-          const apply = typeof editor.editRow === 'function'
-            ? editor.editRow.bind(editor)
-            : editor.edit.bind(editor)
-          await withWriteLock(async () => {
+          // A rejection from the editor is final: falling back to a raw YAML
+          // write would bypass schema/activation validation.
+          const apply = hasEditRow ? editor.editRow!.bind(editor) : editor.edit.bind(editor)
+          try {
             await apply(entry, () => nextConfig)
-          })
+          } catch (e) {
+            return { ok: false, error: message(e) }
+          }
           return { ok: true }
         }
-      } catch (e) {
-        // Fall through to the file edit; the diagnostic explains an override
-        // by a home patch, which the file fallback also cannot change.
-        const warning = message(e)
-        const result = await editProfileFile(id, nextConfig)
-        return result.ok ? { ...result, warning } : result
       }
-    }
-    return withWriteLock(() => editProfileFile(id, nextConfig))
+      return editProfileFile(id, nextConfig)
+    })
   }
 
   async function editProfileFile(id: string, nextConfig: Record<string, any>): Promise<Record<string, any>> {
@@ -1428,13 +1579,21 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
     return live.find((e) => e.patchId === id) || live.find((e) => e.entryId === id) || live.find((e) => e.entryId.endsWith(':' + id))
   }
 
+  // Enabling is only settled once the row is enabled AND its fiber reached
+  // 'active'; a row that is merely enabled may still be 'loading'. Disabling
+  // is settled as soon as enabled flips to false.
   async function waitForLive(id: string, wantEnabled: boolean, timeoutMs: number): Promise<boolean> {
-    const started = Date.now()
+    // Count the wait budget in the injected timer's own ticks rather than
+    // wall-clock time: ctx.timeout is the single source of waiting, so tests
+    // with an instant timer exercise timeouts without sleeping.
+    let remaining = Math.max(0, timeoutMs)
     for (;;) {
       const entry = await liveEntryFor(id)
-      if (entry && entry.enabled === wantEnabled) return true
-      if (Date.now() - started > timeoutMs) return false
-      await wait(250)
+      if (entry && entry.enabled === wantEnabled && (!wantEnabled || entry.fiberPhase === 'active')) return true
+      if (remaining <= 0) return false
+      const step = Math.min(250, remaining)
+      await wait(step)
+      remaining -= step
     }
   }
 
@@ -1443,28 +1602,28 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
     const enabled = args.enabled === true
     if (!id) return { ok: false, error: 'id is required' }
     if (typeof args.enabled !== 'boolean') return { ok: false, error: 'enabled must be a boolean' }
-    const collected = await collectRows()
-    const row = collected.rows.find((r) => r.id === id)
-    if (!row) return { ok: false, error: `row not found: ${id}` }
-    if (row.level !== 'profile' || row.readOnly) {
-      return { ok: false, error: row.readOnlyReason === 'overridden-by-home' ? 'this row is overridden by the home patch and cannot be changed here' : 'this server is not managed in the current profile' }
-    }
-
-    const manager = optional<PluginManagerService>('pluginManager')
-    const entry = await liveEntryFor(id)
-    if (manager?.setPluginEnabled && entry?.patchId) {
-      const result = await manager.setPluginEnabled(entry.entryId, enabled)
-      if (result.application === 'failed') return { ok: false, error: result.error?.diagnostic || 'plugin manager rejected the change' }
-      if (result.application === 'cancelled') return { ok: false, error: result.error?.diagnostic || 'plugin manager cancelled the change' }
-      const applied = result.application === 'applied'
-      return {
-        ok: true,
-        ...(applied ? {} : { warning: result.application === 'overridden' ? 'a higher-priority layer overrides this row' : 'restart required for this change' }),
-      }
-    }
-
-    const abs = await profilePatch()
     return withWriteLock(async () => {
+      const collected = await collectRows()
+      const row = collected.rows.find((r) => r.id === id)
+      if (!row) return { ok: false, error: `row not found: ${id}` }
+      if (row.level !== 'profile' || row.readOnly) {
+        return { ok: false, error: row.readOnlyReason === 'overridden-by-home' ? 'this row is overridden by the home patch and cannot be changed here' : 'this server is not managed in the current profile' }
+      }
+
+      const manager = optional<PluginManagerService>('pluginManager')
+      const entry = await liveEntryFor(id)
+      if (manager?.setPluginEnabled && entry?.patchId) {
+        const result = await manager.setPluginEnabled(entry.entryId, enabled)
+        if (result.application === 'failed') return { ok: false, error: result.error?.diagnostic || 'plugin manager rejected the change' }
+        if (result.application === 'cancelled') return { ok: false, error: result.error?.diagnostic || 'plugin manager cancelled the change' }
+        const applied = result.application === 'applied'
+        return {
+          ok: true,
+          ...(applied ? {} : { warning: result.application === 'overridden' ? 'a higher-priority layer overrides this row' : 'restart required for this change' }),
+        }
+      }
+
+      const abs = await profilePatch()
       const before = await readPatch(abs)
       const doc = loadDoc(before)
       setDisabledInDoc(doc, id, !enabled)
@@ -1476,34 +1635,41 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
   async function mcpmRestart(args: Record<string, any>) {
     const id = String(args.id || '')
     if (!id) return { ok: false, error: 'id is required' }
-    const collected = await collectRows()
-    const row = collected.rows.find((r) => r.id === id)
-    if (!row) return { ok: false, error: `row not found: ${id}` }
-    if (row.level !== 'profile' || row.readOnly) {
-      return { ok: false, error: row.readOnlyReason === 'overridden-by-home' ? 'this row is overridden by the home patch and cannot be restarted here' : 'this server is not managed in the current profile' }
-    }
-
-    const manager = optional<PluginManagerService>('pluginManager')
-    const entry = await liveEntryFor(id)
-    if (manager?.setPluginEnabled && entry?.patchId) {
-      if (entry.enabled) {
-        const off = await manager.setPluginEnabled(entry.entryId, false)
-        if (off.application === 'failed') return { ok: false, error: off.error?.diagnostic || 'plugin manager rejected the restart' }
-        if (off.application === 'cancelled') return { ok: false, error: off.error?.diagnostic || 'plugin manager cancelled the restart' }
-        await waitForLive(id, false, 5000)
-      }
-      const result = await manager.setPluginEnabled(entry.entryId, true)
-      if (result.application === 'failed') return { ok: false, error: result.error?.diagnostic || 'plugin manager rejected the restart' }
-      if (result.application === 'cancelled') return { ok: false, error: result.error?.diagnostic || 'plugin manager cancelled the restart' }
-      const on = await waitForLive(id, true, 5000)
-      if (on) return { ok: true }
-      if (result.application === 'restart-required') return { ok: true, warning: 'restart required for this change' }
-      return { ok: true, warning: 'loader did not report the service as active within 5 seconds' }
-    }
-
-    const abs = await profilePatch()
-    const canWait = !!entry && typeof manager?.listPlugins === 'function'
     return withWriteLock(async () => {
+      // Restart re-enables the row, so it is a write like any other and shares
+      // the same serialization.
+      const collected = await collectRows()
+      const row = collected.rows.find((r) => r.id === id)
+      if (!row) return { ok: false, error: `row not found: ${id}` }
+      if (row.level !== 'profile' || row.readOnly) {
+        return { ok: false, error: row.readOnlyReason === 'overridden-by-home' ? 'this row is overridden by the home patch and cannot be restarted here' : 'this server is not managed in the current profile' }
+      }
+
+      const manager = optional<PluginManagerService>('pluginManager')
+      const entry = await liveEntryFor(id)
+      if (manager?.setPluginEnabled && entry?.patchId) {
+        const settledOff = async (off: Awaited<ReturnType<PluginManagerService['setPluginEnabled']>>) => {
+          if (off.application === 'failed') return { ok: false, error: off.error?.diagnostic || 'plugin manager rejected the restart' } as const
+          if (off.application === 'cancelled') return { ok: false, error: off.error?.diagnostic || 'plugin manager cancelled the restart' } as const
+          return null
+        }
+        if (entry.enabled) {
+          const off = await manager.setPluginEnabled(entry.entryId, false)
+          const failure = await settledOff(off)
+          if (failure) return failure
+          await waitForLive(id, false, 5000)
+        }
+        const result = await manager.setPluginEnabled(entry.entryId, true)
+        const failure = await settledOff(result)
+        if (failure) return failure
+        if (result.application === 'restart-required') return { ok: true, warning: 'restart required for this change' }
+        const on = await waitForLive(id, true, 5000)
+        if (on) return { ok: true }
+        return { ok: true, warning: 'loader did not report the service as active within 5 seconds' }
+      }
+
+      const abs = await profilePatch()
+      const canWait = !!entry && typeof manager?.listPlugins === 'function'
       const before = await readPatch(abs)
       let doc = loadDoc(before)
       setDisabledInDoc(doc, id, true)
@@ -1533,14 +1699,14 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
   async function mcpmRemove(args: Record<string, any>) {
     const id = String(args.id || '')
     if (!id) return { ok: false, error: 'id is required' }
-    const collected = await collectRows()
-    const row = collected.rows.find((r) => r.id === id)
-    if (!row) return { ok: false, error: `row not found: ${id}` }
-    if (row.level !== 'profile' || row.readOnly) {
-      return { ok: false, error: row.readOnlyReason === 'overridden-by-home' ? 'this row is overridden by the home patch and cannot be removed here' : 'this server is not managed in the current profile' }
-    }
-    const abs = await profilePatch()
     return withWriteLock(async () => {
+      const collected = await collectRows()
+      const row = collected.rows.find((r) => r.id === id)
+      if (!row) return { ok: false, error: `row not found: ${id}` }
+      if (row.level !== 'profile' || row.readOnly) {
+        return { ok: false, error: row.readOnlyReason === 'overridden-by-home' ? 'this row is overridden by the home patch and cannot be removed here' : 'this server is not managed in the current profile' }
+      }
+      const abs = await profilePatch()
       const before = await readPatch(abs)
       const doc = loadDoc(before)
       removeFromDoc(doc, id)
@@ -1610,6 +1776,7 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
         toolLoading: r.toolLoading && r.toolLoading !== 'eager' ? r.toolLoading : undefined,
         failOnStartupError: r.failOnStartupError || undefined,
         maxInstructionBytes: r.maxInstructionBytes || undefined,
+        catalogDescriptionMaxLength: r.catalogDescriptionMaxLength || undefined,
         reconnect: r.reconnect || undefined,
         ...(r.expandTemplates !== undefined ? { expandTemplates: r.expandTemplates } : {}),
         ...(r.oauth !== undefined ? { oauth: r.oauth } : {}),
@@ -1618,14 +1785,18 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
       }))
     const json = JSON.stringify({ exportedAt: new Date().toISOString(), version: pkgVersion, rows }, null, 2)
     let savedTo: string | null = null
+    let warning: string | undefined
     try {
       const p = await paths()
-      savedTo = join(p.home, 'mcp-manager-export.json')
-      await writePatch(savedTo, json)
-    } catch {
-      /* non-fatal */
+      const path = join(p.home, 'mcp-manager-export.json')
+      await writePatch(path, json)
+      // Only advertise the path once the file really exists; the export body
+      // itself is still useful when saving fails.
+      savedTo = path
+    } catch (e) {
+      warning = `export was returned but could not be saved: ${message(e)}`
     }
-    return { ok: true, json, savedTo }
+    return { ok: true, json, savedTo, ...(warning ? { warning } : {}) }
   }
 
   async function mcpmImport(args: Record<string, any>) {
@@ -1716,7 +1887,11 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
         (row.live ? ` | loader:${row.live.enabled ? 'on' : 'off'}${row.live.phase ? ':' + row.live.phase : ''}` : '') +
         (typeof row.toolCount === 'number' ? ` | tools:${row.toolCount}` : '')
       ))
+      const notes = (result.errors || []).filter((e: string) => !e.startsWith('tool listing failed'))
+      const advisory = (result.errors || []).filter((e: string) => e.startsWith('tool listing failed'))
       return 'MCP servers:\n' + (summary.join('\n') || '(none)')
+        + (notes.length > 0 ? '\nWarnings:\n' + notes.join('\n') : '')
+        + (advisory.length > 0 ? '\nNotes:\n' + advisory.join('\n') : '')
     },
   })))
 
@@ -1731,7 +1906,7 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
     async execute(args) {
       const result: any = await mcpmSetEnabled({ id: args.id, enabled: args.enabled })
       if (!result.ok) throw new Error(result.error)
-      return 'OK: ' + args.id + ' now ' + (args.enabled ? 'enabled' : 'disabled')
+      return 'OK: ' + args.id + ' now ' + (args.enabled ? 'enabled' : 'disabled') + (result.warning ? ' (' + result.warning + ')' : '')
     },
   })))
 
@@ -1757,7 +1932,7 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
       transport: { type: 'string', required: true, description: 'streamable-http or stdio.' },
       url: { type: 'string', description: 'Server URL (required for streamable-http).' },
       command: { type: 'string', description: 'Executable (required for stdio).' },
-      args: { type: 'string', description: 'Arguments separated by newlines (stdio).' },
+      args: { type: 'string', description: 'Arguments: one per line, or a single line split on spaces/commas with "..." or \'...\' grouping for values that contain spaces (stdio).' },
       headers: { type: 'string', description: 'Extra headers as key=value lines (streamable-http).' },
       env: { type: 'string', description: 'Extra env vars as key=value lines (stdio).' },
       cwd: { type: 'string', description: 'Working directory for a stdio server.' },
@@ -1766,6 +1941,13 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
       closeTimeoutMs: { type: 'number', description: 'Close timeout in ms (DSH 0.3.x; default 5000).' },
       toolLoading: { type: 'string', description: 'DSH 0.3.x tool loading: eager (default) or on-demand.' },
       failOnStartupError: { type: 'boolean', description: 'Reject activation when the initial connection fails.' },
+      maxInstructionBytes: { type: 'number', description: 'Maximum server-instruction bytes (default 32768).' },
+      catalogDescriptionMaxLength: { type: 'number', description: 'DSH 0.3.x maximum catalog description length (default 160, minimum 4).' },
+      reconnectEnabled: { type: 'boolean', description: 'Reconnect after the connection drops (default true).' },
+      reconnectInitialDelayMs: { type: 'number', description: 'Initial reconnect delay in ms (default 500).' },
+      reconnectMaxDelayMs: { type: 'number', description: 'Maximum reconnect delay in ms (default 30000).' },
+      reconnectMaxAttempts: { type: 'number', description: 'Maximum reconnect attempts (default 10).' },
+      enabled: { type: 'boolean', description: 'Whether the new server starts enabled (default true; false adds it disabled).' },
     },
     output: { schema: { type: 'string' }, render: (_a, value) => text(value) },
     async execute(args) {
@@ -1834,18 +2016,25 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
         }
 
         const readBody = () => new Promise<string>((resolve, reject) => {
-          const chunks: string[] = []
+          // Accumulate raw byte buffers and decode only once at the end: a
+          // multi-byte UTF-8 character may straddle two 'data' chunks.
+          const chunks: Buffer[] = []
           let size = 0
           req.on('data', (chunk) => {
-            const value = String(chunk ?? '')
-            size += Buffer.byteLength(value, 'utf8')
+            if (chunk === undefined || chunk === null) return
+            const buf = Buffer.isBuffer(chunk)
+              ? chunk
+              : chunk instanceof Uint8Array
+                ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+                : Buffer.from(String(chunk), 'utf8')
+            size += buf.length
             if (size > MAX_BODY) {
               reject(new Error('request body too large'))
               return
             }
-            chunks.push(value)
+            chunks.push(buf)
           })
-          req.on('end', () => resolve(chunks.join('')))
+          req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
           req.on('error', reject)
         })
 
