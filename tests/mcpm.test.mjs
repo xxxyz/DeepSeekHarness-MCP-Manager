@@ -310,6 +310,49 @@ test('origin gate accepts loopback aliases and rejects another port', async () =
   assert.equal(result.status, 403)
 })
 
+test('origin gate accepts matching Host and X-Forwarded-Host for public/proxied access', async () => {
+  const home = freshHome('dsh-mcp-')
+  const ctx = apply(home)
+  await call(ctx._route(), { op: 'mcpm-add', args: { serverName: 'origin2', transport: 'stdio', command: 'echo' } })
+
+  // Exact server.getOrigin() still allowed.
+  let result = await call(ctx._route(), { op: 'mcpm-list', args: {} }, { origin: 'http://127.0.0.1:1618' })
+  assert.equal(result.status, 200)
+  assert.equal(result.json.ok, true)
+
+  // Public --trusted-host / --public-url where server.getOrigin() points to the bind address.
+  result = await call(ctx._route(), { op: 'mcpm-list', args: {} }, {
+    origin: 'http://203.0.113.10:3301',
+    host: '203.0.113.10:3301',
+  })
+  assert.equal(result.status, 200)
+  assert.equal(result.json.ok, true)
+
+  // Reverse proxy via X-Forwarded-Host (with and without default TLS port).
+  result = await call(ctx._route(), { op: 'mcpm-list', args: {} }, {
+    origin: 'https://dsh.example.com',
+    'x-forwarded-host': 'dsh.example.com, internal.proxy',
+  })
+  assert.equal(result.status, 200)
+  assert.equal(result.json.ok, true)
+
+  result = await call(ctx._route(), { op: 'mcpm-list', args: {} }, {
+    origin: 'https://dsh.example.com',
+    'x-forwarded-host': 'dsh.example.com:443',
+  })
+  assert.equal(result.status, 200)
+  assert.equal(result.json.ok, true)
+
+  // Real cross-origin request remains rejected.
+  result = await call(ctx._route(), { op: 'mcpm-list', args: {} }, {
+    origin: 'https://evil.example',
+    host: '203.0.113.10:3301',
+    'x-forwarded-host': 'dsh.example.com',
+  })
+  assert.equal(result.status, 403)
+  assert.equal(result.json.error, 'cross-origin request rejected')
+})
+
 test('token gate: write ops rejected without x-dsh-token, read ops stay open', async () => {
   const home = freshHome('dsh-mcp-')
   const ctx = makeCtx(home)
