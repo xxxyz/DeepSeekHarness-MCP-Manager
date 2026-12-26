@@ -1990,13 +1990,26 @@ export function apply(ctx: DshContext, config?: ManagerConfig): void {
           let sameOrigin = false
           try {
             const actual = new URL(origin)
+            const normalizeHost = (raw: string, proto: string): string => {
+              const host = String(raw || '').split(',')[0].trim().toLowerCase()
+              if (!host) return ''
+              if (proto === 'http:' && host.endsWith(':80')) return host.slice(0, -3)
+              if (proto === 'https:' && host.endsWith(':443')) return host.slice(0, -4)
+              return host
+            }
+            const actualHost = normalizeHost(actual.host, actual.protocol)
+            const reqHost = normalizeHost(header('host'), actual.protocol)
+            const fwdHost = normalizeHost(header('x-forwarded-host'), actual.protocol)
+            const hostMatches = Boolean(actualHost)
+              && (actualHost === reqHost || (Boolean(fwdHost) && actualHost === fwdHost))
             const expected = typeof server.getOrigin === 'function' ? server.getOrigin() : ''
             if (expected) {
               const want = new URL(expected)
               sameOrigin = actual.origin === want.origin
+                || hostMatches
                 || (actual.protocol === want.protocol && actual.port === want.port && isLoopback(actual.hostname) && isLoopback(want.hostname))
             } else {
-              sameOrigin = isLoopback(actual.hostname) || actual.host === header('host')
+              sameOrigin = isLoopback(actual.hostname) || hostMatches
             }
           } catch {
             /* unparseable origin */
