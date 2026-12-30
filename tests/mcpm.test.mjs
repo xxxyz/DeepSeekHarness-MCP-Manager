@@ -1264,3 +1264,31 @@ test('mcpm-restart still enables a disabled row and waits for it to become activ
   assert.equal(result.json.warning, undefined)
   assert.deepEqual(calls, [['include:mcp-rst', true]], 'a disabled row is only enabled, never toggled off first')
 })
+
+// --- DSH 0.4.0 compatibility ---
+
+test('host plugin injects std:timer instead of legacy timer (DSH 0.4.0)', () => {
+  assert.deepEqual(Array.from(plugin.inject), ['std:timer', 'fs', 'tools'])
+  assert.ok(!plugin.inject.includes('timer'), 'legacy timer service key must not be injected')
+})
+
+test('writePatch handles synchronous sandboxPolicy.resolve() (DSH 0.4.0)', async () => {
+  const home = freshHome('dsh-mcp-')
+  let resolvedMode = null
+  const { ctx } = captureApply(home, {
+    services: {
+      sandboxPolicy: {
+        resolve(req) {
+          resolvedMode = req.mode
+          return { mode: req.mode, workspaceRoot: home }
+        },
+      },
+    },
+  })
+  const result = await call(ctx._route(), {
+    op: 'mcpm-add',
+    args: { serverName: 'syncpolicy', transport: 'stdio', command: 'echo' },
+  })
+  assert.equal(result.json.ok, true)
+  assert.equal(resolvedMode, 'danger-full-access')
+})

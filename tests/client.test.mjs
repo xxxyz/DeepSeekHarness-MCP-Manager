@@ -504,7 +504,8 @@ test('browser module id is the package name and exports apply/inject', () => {
     if (name === 'react') return React
     throw new Error('unexpected require: ' + name)
   })
-  assert.deepEqual(Array.from(exports.inject), ['slots', 'locale', 'timer'])
+  assert.deepEqual(Array.from(exports.inject), ['slots', 'locale', 'std:timer'])
+  assert.ok(!exports.inject.includes('timer'), 'client must inject std:timer instead of legacy timer')
   assert.equal(typeof exports.apply, 'function')
 })
 

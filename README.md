@@ -14,7 +14,7 @@
 [![npm version](https://img.shields.io/npm/v/@xxxyz/dsh-mcp-manager?logo=npm&color=cb3837)](https://www.npmjs.com/package/@xxxyz/dsh-mcp-manager)
 [![License](https://img.shields.io/github/license/xxxyz/DeepSeekHarness-MCP-Manager?color=blue)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%3E%3D20-339933?logo=node.js)](package.json)
-[![DSH](https://img.shields.io/badge/dsh-%3E%3D0.2.1--rc.2%20%3C0.3.0--0%20%7C%7C%20%3E%3D0.3.0--rc.1%20%3C0.4.0--0-4d6bfe)](package.json)
+[![DSH](https://img.shields.io/badge/dsh-%5E0.4.0--rc.1-4d6bfe)](package.json)
 [![GitHub](https://img.shields.io/badge/GitHub-xxxyz%2FDeepSeekHarness--MCP--Manager-181717?logo=github)](https://github.com/xxxyz/DeepSeekHarness-MCP-Manager)
 [![dsh.market](https://img.shields.io/badge/dsh.market-%E2%9C%93-3fb950)](https://dsh.market)
 [![awesome-dsh-plugin](https://img.shields.io/badge/awesome--dsh--plugin-%E5%B7%B2%E6%94%B6%E5%BD%95-3fb950)](https://awesome-dsh-plugin.com)
@@ -81,7 +81,7 @@ dsh plugin --profile desktop add @xxxyz/dsh-mcp-manager@latest
 
 也可把 `~/.dsh/profiles/<profile>/package.json` 里的版本号改高后 `pnpm install`。改完**硬刷新浏览器**（Cmd/Ctrl+Shift+R）即可（client 改动无需重启 DSH）。
 
-> **版本要求**：本包声明 `engines.dsh = ">=0.2.1-rc.2 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0"`。在更旧的 DSH（如 0.1.x）上会被启动检查拒绝挂载；0.2.1-rc.2 起至 0.3.x 的正式版与 RC 都在范围内（DSH 用 `includePrerelease` 语义判定，所以能匹配 `0.3.0-rc.4` 这类预发布）。已在 **DSH 0.2.1-rc.2 ~ 0.2.2-rc.5** 及 **0.3.0-rc.4** 上验证；0.4.x 需要按新契约升级。
+> **版本要求**：本包声明 `engines.dsh = "^0.4.0-rc.1"`（即 `>=0.4.0-rc.1 <0.5.0-0`）。DSH 0.4.0-alpha.2 起将 `timer` 服务迁移至 `std:timer`，因此 4.x 面向 **DSH 0.4.x**；仍在 **DSH 0.2.x / 0.3.x** 的用户请使用 `3.1.1`。
 
 <details>
 <summary><b>常见问题</b></summary>
@@ -89,7 +89,7 @@ dsh plugin --profile desktop add @xxxyz/dsh-mcp-manager@latest
 | 现象 | 原因与解决 |
 |---|---|
 | 装完设置里没有「MCP 服务 / Skills」 | 硬刷新（Cmd/Ctrl+Shift+R）；仍没有就重启 DSH 一次。 |
-| 提示 DSH 版本不兼容 | 本包支持 DSH **0.2.1-rc.2 起的 0.2.x** 与 **0.3.0-rc.1 起的 0.3.x**（完整范围见上方版本要求）。把 DSH 升级到范围内（如 0.2.1-rc.2+ 或 0.3.x），或改用旧版插件。 |
+| 提示 DSH 版本不兼容 | 本包支持 **DSH 0.4.x**（`^0.4.0-rc.1`）。将 DSH 升级至 `0.4.0-rc.1` 或更高 0.4.x 版本；若使用 DSH 0.2.x / 0.3.x，请安装 `@xxxyz/dsh-mcp-manager@3.1.1`。 |
 | 页面出现**两个 MCP 页签 / 工具重复** | 双挂载：同时存在旧的 loader 行与新的 bundle 条目。删掉 `cordis.patch.yml` 里的旧 loader 行，或 `dsh.profile.bundles` 里的条目，重启 DSH。 |
 | 切换/重启返回 `unaddressable` 或 `management-required` | 该行来自 bundle 或聚合层，DSH 不允许经 profile patch 修改；页面按只读展示。 |
 | 页面里有一行标记“全局 home（只读）” | 该行来自 `~/.dsh/cordis.patch.yml`，优先级高于 profile。管理器只展示、不修改；要编辑请在该 profile 新增一份。 |

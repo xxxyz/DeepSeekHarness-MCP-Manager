@@ -1,4 +1,4 @@
-// dsh-mcp-manager — host half for DeepSeek Harness 0.2.x–0.3.x.
+// dsh-mcp-manager — host half for DeepSeek Harness 0.4.x.
 //
 // Modern Cordis plugin shape (DSH 0.2 plugin documentation):
 //   * named exports: `name`, `inject`, `Config`, `apply` — no object-form plugin
@@ -60,7 +60,7 @@ interface SettingsService {
 }
 
 interface SandboxPolicyService {
-  resolve(options: { mode: string }): Promise<unknown>
+  resolve(options: { mode: string }): unknown | Promise<unknown>
 }
 
 interface WebRoute {
@@ -169,7 +169,8 @@ interface SkillService {
 }
 
 interface DshContext {
-  timer: unknown
+  'std:timer'?: unknown
+  std?: { timer?: unknown }
   fs: FsService
   tools: ToolsService
   timeout(delay: number): Promise<void>
@@ -190,7 +191,7 @@ export const Config = z.object({
 export type ManagerConfig = { token?: string }
 
 export const name = 'dsh-mcp-manager'
-export const inject = ['timer', 'fs', 'tools']
+export const inject = ['std:timer', 'fs', 'tools']
 
 const MCP_NAME = '@deepseek-ai/dsh-mcp-client'
 const OVERRIDE_PROVIDER = 'dsh-mcp-manager-override'
