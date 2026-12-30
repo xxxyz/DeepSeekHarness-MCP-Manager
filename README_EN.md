@@ -14,7 +14,7 @@
 [![npm version](https://img.shields.io/npm/v/@xxxyz/dsh-mcp-manager?logo=npm&color=cb3837)](https://www.npmjs.com/package/@xxxyz/dsh-mcp-manager)
 [![License](https://img.shields.io/github/license/xxxyz/DeepSeekHarness-MCP-Manager?color=blue)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%3E%3D20-339933?logo=node.js)](package.json)
-[![DSH](https://img.shields.io/badge/dsh-%3E%3D0.2.1--rc.2%20%3C0.3.0--0%20%7C%7C%20%3E%3D0.3.0--rc.1%20%3C0.4.0--0-4d6bfe)](package.json)
+[![DSH](https://img.shields.io/badge/dsh-%5E0.4.0--rc.1-4d6bfe)](package.json)
 [![GitHub](https://img.shields.io/badge/GitHub-xxxyz%2FDeepSeekHarness--MCP--Manager-181717?logo=github)](https://github.com/xxxyz/DeepSeekHarness-MCP-Manager)
 [![dsh.market](https://img.shields.io/badge/dsh.market-%E2%9C%93-3fb950)](https://dsh.market)
 [![awesome-dsh-plugin](https://img.shields.io/badge/awesome--dsh--plugin-listed-3fb950)](https://awesome-dsh-plugin.com)
@@ -73,7 +73,7 @@ dsh plugin --profile desktop add @xxxyz/dsh-mcp-manager@latest
 
 You can also raise the version in `~/.dsh/profiles/<profile>/package.json` and run `pnpm install`, then hard-refresh.
 
-> **Version requirement**: this package declares `engines.dsh = ">=0.2.1-rc.2 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0"`. Older DSH releases (0.1.x) refuse to mount it; every 0.2.1-rc.2+ and 0.3.x release, prereleases included, is covered (DSH evaluates ranges with `includePrerelease`, which is what lets `0.3.0-rc.4` match). Verified on **DSH 0.2.1-rc.2 – 0.2.2-rc.5** and **0.3.0-rc.4**; 0.4.x needs an upgrade against the new contract.
+> **Version requirement**: this package declares `engines.dsh = "^0.4.0-rc.1"` (equivalent to `>=0.4.0-rc.1 <0.5.0-0`). Because DSH 0.4.0-alpha.2 moved the timer service key from `timer` to `std:timer`, the 4.x line targets **DSH 0.4.x**; users still on **DSH 0.2.x / 0.3.x** should stay on `@xxxyz/dsh-mcp-manager@3.1.1`.
 
 <details>
 <summary><b>FAQ</b></summary>
@@ -81,7 +81,7 @@ You can also raise the version in `~/.dsh/profiles/<profile>/package.json` and r
 | Symptom | Cause and fix |
 |---|---|
 | No “MCP servers” / “Skills” section | Hard-refresh (Cmd/Ctrl+Shift+R); if it is still missing, restart DSH. |
-| DSH version is incompatible | This build supports DSH **0.2.x from 0.2.1-rc.2** and **0.3.x from 0.3.0-rc.1** (see the full range above). Upgrade DSH into that range (e.g. 0.2.1-rc.2+ or 0.3.x), or use an older plugin major. |
+| DSH version is incompatible | This build supports **DSH 0.4.x** (`^0.4.0-rc.1`). Upgrade DSH to `0.4.0-rc.1` or a newer 0.4.x release, or install `@xxxyz/dsh-mcp-manager@3.1.1` for DSH 0.2.x / 0.3.x. |
 | Two MCP tabs or duplicated tools | Double mount: an old loader row and the bundle entry both exist. Remove the old row from `cordis.patch.yml` or the profile bundle list, then restart. |
 | Enable/restart says `unaddressable` or `management-required` | The row comes from a bundle or aggregate layer that DSH does not address through the profile patch; the page shows it read-only. |
 | A row is tagged “Global home (read-only)” | The row comes from `~/.dsh/cordis.patch.yml`, which outranks the profile. The manager only displays it; add a copy in the current profile to edit it. |

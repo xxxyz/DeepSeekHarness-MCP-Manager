@@ -45,7 +45,8 @@ export function makeCtx(home, files, extra = {}) {
     ...(extra.services || {}),
   }
   const ctx = {
-    timer: {},
+    'std:timer': {},
+    std: { timer: {} },
     timeout: () => Promise.resolve(),
     tools,
     skills,

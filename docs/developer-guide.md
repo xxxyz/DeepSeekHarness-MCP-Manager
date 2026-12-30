@@ -1,10 +1,10 @@
 # dsh-mcp-manager 开发文档
 
-本仓库的开发 / 调试 / 发布指南，面向 DSH **0.2.1-rc.2 起的 0.2.x 与 0.3.0-rc.1 起的 0.3.x** 插件契约（当前开发与实测基线为 0.3.0-rc.4）。需要改动源码或排查挂载问题的人从这里开始。
+本仓库的开发 / 调试 / 发布指南，面向 DSH **0.4.x（`^0.4.0-rc.1`）** 插件契约（当前开发基线为 `0.4.0-rc.1`）。需要改动源码或排查挂载问题的人从这里开始。
 
 ## 一、项目概览
 
-`dsh-mcp-manager` 是 DSH 0.2.x / 0.3.x 通用的双半 bundle 插件：
+`dsh-mcp-manager` 是 DSH 0.4.x 双半 bundle 插件（0.2.x / 0.3.x 请使用 3.1.1）：
 
 - **宿主半（host）**：`src/index.ts` → 编译产物 `lib/index.js`。命名导出 `name` / `inject` / `Config` / `apply`（函数形态 Cordis 插件）。
   - 注册 4 个模型工具与精确路由 `POST /dsh-mcp-manager/api`。
@@ -149,11 +149,11 @@ export function apply(ctx, config) { ... }
 - **`mcp_manager_list`**：读取补丁失败（`mcpm-list` 返回 `ok:false`）时工具抛错，把错误文本（含补丁解析错误）交给模型；工具表读取失败（`tool listing failed: …`）不使工具失败，而是在文本末尾的 `Notes:` 区提示，补丁解析 warning 在 `Warnings:` 区。`mcp_manager_restart` 保留 D2 语义（可重启停用行并重新启用），返回值有 `warning` 时同样附在文本里。
 
 - **0.3.x**：`defineTool` 要求 `output: { schema, render }` 声明（本插件 4 个工具均已带）；`ToolsService` 不再有 `schemas()`，改用 `getAll()` / `get(name)` / `names()`。插件用 `listToolSchemas()` 统一读取：有 `getAll()` 用 `getAll()`，否则回退 0.2.x 的 `schemas()`。
-- 0.3.x 的插件兼容性由 `evaluatePluginCompatibility()` 判定：有 `engines.dsh` 时只看它并用 `semver.satisfies(v, range, { includePrerelease: true })`；因此要覆盖 0.3 预发布，范围必须写成 `>=0.2.1-rc.2 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0`（`<0.3.0` 在 includePrerelease 下不包含 `0.3.0-rc.4`）。
+- **0.4.x**：Cordis 4.3.0 将内置计时器服务键从 `timer` 迁移到 `std:timer`（宿主 `inject = ['std:timer', 'fs', 'tools']`，客户端 `exports.inject = ['slots', 'locale', 'std:timer']`）；`ctx.timeout()` / `ctx.interval()` 保持原名。`sandboxPolicy.resolve()` 现为同步返回（`await` 兼容同步与异步）。`engines.dsh` 声明为 `^0.4.0-rc.1`。
 
 ## 五、浏览器半
 
-- module id = 包名；`exports.inject = ['slots','locale','timer']`；`exports.apply(ctx)`。
+- module id = 包名；`exports.inject = ['slots', 'locale', 'std:timer']`；`exports.apply(ctx)`（样式通过 `ctx.effect` 注册并在卸载时清理）。
 - `ctx.locale.register('dsh.mcpManager', { zh, en })`；组件通过槽位 `locale: NS` 获得 `t`。
 - 两个 `settings.section` 注册，`label: () => t('mcpNav')` / `t('skillNav')`。
 - 样式只用 `--dsw-alias-*` token（带 fallback）；不要 import `@deepseek-ai/dsh-client-ui-primitives`（官方 practices 明确禁止普通 JS 插件加载 Harness Client 包）。
@@ -220,8 +220,8 @@ npm publish --registry=https://registry.npmjs.org
 - 本机 profile 若用 link/tarball，改回 registry 版本再 `pnpm install`。
 - `pnpm 11 minimumReleaseAge` 可能让 `@latest` 静默回退到旧版本；把新版本加入 `~/.dsh/profiles/<profile>/pnpm-workspace.yaml` 的 `minimumReleaseAgeExclude`（带版本号的 OR 范围）。
 - pnpm packument 缓存可能保留旧 dist-tags；删除 `%LOCALAPPDATA%\pnpm-cache\...\@xxxyz\dsh-mcp-manager.jsonl` 再试。
-- 版本要求：`engines.dsh = ">=0.2.1-rc.2 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0"`；不要把 `engines.dsh` 去掉后只留 `peerDependencies` 的旧范围，否则 DSH 0.2.1 会判定不兼容。该范围已覆盖并实测 `0.2.1-rc.2`、`0.2.1-rc.5`、`0.2.2-rc.5`、`0.3.0-rc.4`；README 的 DSH 徽章与常见问题必须与这个范围一致（0.2.x 从 0.2.1-rc.2 起，0.3.x 从 0.3.0-rc.1 起）。
-- 开发依赖：DSH `0.3.0-rc.4` + cordis `4.2.1` + React/ReactDOM `19.3.1`；安装用 `npm install --legacy-peer-deps`。0.3.x 的 `dsh-*` 包 peer 依赖较多，缺 `dsh-error` 等会直接导致测试加载失败——按报错把对应 `@deepseek-ai/dsh-*` 加进 devDependencies。
+- 版本要求：`engines.dsh = "^0.4.0-rc.1"`；不要把 `engines.dsh` 去掉后只留 `peerDependencies` 的旧范围，否则 DSH 会判定不兼容。README 的 DSH 徽章与常见问题必须与这个范围一致。
+- 开发依赖：DSH `0.4.0-rc.1` + cordis `4.3.0` + schemastery `3.21.0` + React/ReactDOM `19.3.1`；安装用 `npm install --legacy-peer-deps`。DSH `dsh-*` 包 peer 依赖较多，按报错把对应 `@deepseek-ai/dsh-*` 加进 devDependencies。
 - 0.3.x 客户端共享模块表提供的是 React 19.3（`ui-react` 行）；普通 `require('react')` 照旧可用，但 devDependencies 要对齐，别用已移除的 `ReactDOM.render` / `findDOMNode` / defaultProps 等。
 
 ## 九、维护注意
